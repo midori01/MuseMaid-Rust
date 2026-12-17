@@ -10,6 +10,21 @@ and of the running instance (`~/musemaid-deploy`). The Python
 version lives on a separate host (kix1); the two never run the same
 session. Switching hosts means: stop one, start the other.
 
+## Download (prebuilt binary)
+
+Grab the tarball for your architecture from
+[GitHub Releases](https://github.com/midori01/MuseMaid-Rust/releases)
+(`linux-x86_64` / `linux-aarch64`, built by GitHub Actions, stripped
+`musemaid` + `login` binaries):
+
+```sh
+tar xzf musemaid-rust-v0.1.0-linux-x86_64.tar.gz
+cd musemaid-rust-v0.1.0-linux-x86_64
+cp config.example.toml musemaid.toml   # fill in api_id / api_hash
+./login --config musemaid.toml         # QR scan or phone + 2FA
+./musemaid --run --config musemaid.toml
+```
+
 ## Layout
 
 ```
