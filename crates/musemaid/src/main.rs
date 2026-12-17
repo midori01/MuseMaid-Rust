@@ -620,6 +620,123 @@ mod wiring {
             .map_err(|e| e.to_string())?
     }
 
+    /// `-update`: download the latest GitHub release binary for
+    /// this arch, verify its sha256, atomically replace the
+    /// running binary (+ `login` sibling), smoke-test, roll back
+    /// on any failure. Returns (tag, updated).
+    fn self_update(force: bool) -> Result<(String, bool), String> {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let run = |cmd: &str| -> Result<String, String> {
+            let out = std::process::Command::new("timeout")
+                .arg("180")
+                .arg("sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+            if out.status.success() {
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            } else {
+                Err(format!(
+                    "{cmd}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        };
+        let api = run(
+            "curl -fsSL -H 'Accept: application/vnd.github+json' \
+             https://api.github.com/repos/midori01/MuseMaid-Rust/releases/latest",
+        )?;
+        let field = |key: &str| -> Option<String> {
+            let pat = format!("\"{key}\": \"");
+            let start = api.find(&pat)? + pat.len();
+            let end = api[start..].find('"')? + start;
+            Some(api[start..end].to_string())
+        };
+        let tag = field("tag_name").ok_or("no tag_name in release")?;
+        if !force && tag.trim_start_matches('v') == VERSION {
+            return Ok((tag, false));
+        }
+        let asset = format!("musemaid-rust-{tag}-linux-{arch}.tar.gz");
+        let url_for = |name: &str| -> Option<String> {
+            api.split("\"browser_download_url\": \"")
+                .skip(1)
+                .filter_map(|s| s.split('"').next())
+                .find(|u| u.ends_with(name))
+                .map(|u| u.to_string())
+        };
+        let tar_url = url_for(&asset).ok_or_else(|| format!("no asset {asset}"))?;
+        let sha_url = url_for(&format!("{asset}.sha256"));
+        let tmp = std::env::temp_dir().join(format!("musemaid-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            run(&format!(
+                "curl -fsSL -o '{}/{asset}' '{tar_url}'",
+                tmp.display()
+            ))?;
+            if let Some(sha_url) = sha_url {
+                run(&format!(
+                    "curl -fsSL -o '{}/{asset}.sha256' '{sha_url}' && \
+                     cd '{}' && sha256sum -c '{asset}.sha256'",
+                    tmp.display(),
+                    tmp.display()
+                ))?;
+            }
+            run(&format!(
+                "tar -xzf '{}/{asset}' -C '{}'",
+                tmp.display(),
+                tmp.display()
+            ))?;
+            let pkg = tmp.join(format!("musemaid-rust-{tag}-linux-{arch}"));
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let dir = exe.parent().ok_or("no exe dir")?.to_path_buf();
+            // Smoke-test before touching the live binary.
+            run(&format!("chmod +x '{}/musemaid' '{}/login' && '{}/musemaid' --version", pkg.display(), pkg.display(), pkg.display()))?;
+            for name in ["musemaid", "login"] {
+                let live = dir.join(name);
+                let backup = dir.join(format!("{name}.bak"));
+                if live.exists() {
+                    std::fs::copy(&live, &backup).map_err(|e| e.to_string())?;
+                }
+                let staged = dir.join(format!(".{name}.new"));
+                std::fs::copy(pkg.join(name), &staged).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        &staged,
+                        std::fs::Permissions::from_mode(0o755),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                std::fs::rename(&staged, &live).map_err(|e| {
+                    // Roll back this file.
+                    let _ = std::fs::copy(&backup, &live);
+                    e.to_string()
+                })?;
+            }
+            // Post-swap smoke test; roll back both on failure.
+            if run(&format!("'{}' --version", exe.display())).is_err() {
+                for name in ["musemaid", "login"] {
+                    let _ = std::fs::copy(
+                        dir.join(format!("{name}.bak")),
+                        dir.join(name),
+                    );
+                }
+                return Err("new binary failed smoke test, rolled back".into());
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        result.map(|_| (tag, true))
+    }
+
     fn handler<F>(f: F) -> Arc<dyn CommandHandler>
     where
         F: for<'a> Fn(&'a Invocation, &'a Transport) -> BoxFuture<'a, Vec<Action>>
@@ -1928,16 +2045,43 @@ mod wiring {
                 })
             },
         );
-        // ~recovery / ~update: not wired in Rust; say so plainly
-        // instead of pretending (logic ported, transport pending).
-        for (name, desc_zh, desc_en, hint_zh, hint_en) in [
-            ("recovery", "从备份恢复", "Restore from backup", "Rust 版未接线恢复功能，请手动解包备份", "restore is not wired in the Rust version; unpack the backup manually"),
-            ("update", "检查更新", "Check for updates", "Rust 版未接线自更新，请手动拉取源码重新构建部署", "self-update is not wired in the Rust version; pull the source and rebuild manually"),
-        ] {
-            let (meta, handler) =
-                cut_stub(name, if en { desc_en } else { desc_zh }, hint_zh, hint_en, state);
+        // -recovery: not wired; say so plainly.
+        {
+            let (meta, handler) = cut_stub(
+                "recovery",
+                if en { "Restore from backup" } else { "从备份恢复" },
+                "Rust 版未接线恢复功能，请手动解包备份",
+                "restore is not wired in the Rust version; unpack the backup manually",
+                state,
+            );
             r.register(meta, handler);
         }
+        // -update (need_admin): self-update from GitHub releases.
+        r.register(
+            meta("update", "Update MuseMaid-Rust from GitHub releases", "[force]", true, false),
+            handler(move |inv, _tp| {
+                let force = !inv.command.raw_args.trim().is_empty();
+                Box::pin(async move {
+                    let res = tokio::task::spawn_blocking(move || self_update(force))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                    match res {
+                        Ok((tag, false)) => {
+                            edit(format!("Already up to date ({tag})."))
+                        }
+                        Ok((tag, true)) => vec![
+                            Action::Edit(format!(
+                                "Updated to {tag}. Restarting…"
+                            )),
+                            Action::SleepSecs(1),
+                            Action::RestartProcess,
+                        ],
+                        Err(e) => edit(format!("Update failed: {e}")),
+                    }
+                })
+            }),
+        );
         // -sh (need_admin): real shell execution.
         r.register(
             meta("sh", if en { "Remotely execute Shell commands on Telegram." } else { "在 Telegram 上远程执行 Shell 命令。" }, if en { "<command>" } else { "<命令>" }, true, false),
