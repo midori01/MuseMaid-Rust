@@ -1,0 +1,24 @@
+[package]
+name = "musemaid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MuseMaid-Rust binary (Phase 1: version/config summary, no Telegram login)"
+
+[features]
+# Interactive fresh-login binary (src/bin/login.rs). Opt-in so the
+# main musemaid binary never links the MTProto stack until it needs it:
+#   cargo run -p musemaid --features login --bin login -- --help
+login = ["dep:musemaid-telegram", "dep:rpassword"]
+
+[[bin]]
+name = "login"
+path = "src/bin/login.rs"
+required-features = ["login"]
+
+[dependencies]
+musemaid-core = { path = "../musemaid-core" }
+musemaid-plugins = { path = "../musemaid-plugins" }
+musemaid-telegram = { path = "../musemaid-telegram", optional = true }
+# Hidden 2FA password prompt (no echo).
+rpassword = { version = "7", optional = true }

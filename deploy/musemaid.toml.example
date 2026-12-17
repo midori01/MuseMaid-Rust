@@ -1,0 +1,23 @@
+# MuseMaid-Rust deploy config (Muse VM). Real copy lives at
+# ~/musemaid-deploy/musemaid.toml with mode 600 — never commit it.
+#
+# Command prefix "-" (Python deleted from this VM 2026-12-17;
+# kix1 runs the Python version).
+prefix = "-"
+
+# Telegram API credentials from https://my.telegram.org
+
+api_id = 0
+api_hash = ""
+
+language = "en"
+timezone = "Asia/Tokyo"
+# log_chat_id = -1000000000000
+
+# Muse VM egress proxy is HTTP CONNECT. kind = "http" makes the binary
+# start its in-process SOCKS5->HTTP CONNECT bridge (grammers is
+# SOCKS5-only); do not point grammers at this address directly.
+[proxy]
+kind = "http"
+addr = "hatch-egress-proxy"
+port = 3128

@@ -1,0 +1,18 @@
+# MuseMaid-Rust example config. Copy to musemaid.toml, fill in,
+# chmod 600. Never commit the real file.
+
+prefix = "-"
+language = "en"
+timezone = "Asia/Tokyo"
+# log_chat_id = -1000000000000
+
+# Telegram API credentials from https://my.telegram.org
+api_id = 0
+api_hash = ""
+
+# Egress proxy (Muse VM: HTTP CONNECT; the binary bridges
+# SOCKS5 -> HTTP CONNECT for grammers). Remove if direct egress.
+[proxy]
+kind = "http"
+addr = "hatch-egress-proxy"
+port = 3128

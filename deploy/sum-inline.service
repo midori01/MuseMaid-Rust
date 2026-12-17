@@ -1,0 +1,24 @@
+[Unit]
+Description=Midori Sum inline bot handler (Muse VM)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/musemaid-deploy
+ExecStart=/usr/bin/python3 /home/hatch/musemaid-deploy/sum_inline_bot.py
+Restart=always
+RestartSec=10
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+# Owner id in deploy-dir env file (never committed):
+#   echo MUSEMAID_SUM_OWNER_ID=<telegram user id> > ~/musemaid-deploy/sum-inline.env
+EnvironmentFile=-/home/hatch/musemaid-deploy/sum-inline.env
+Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+Environment=NO_PROXY=localhost,127.0.0.1
+Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
+
+[Install]
+WantedBy=default.target

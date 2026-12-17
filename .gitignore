@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+# Never commit credentials or live sessions.
+*.session
+*.session-journal
+musemaid.toml
+config.yml
+data/
+.env
+musemaid-state.txt
+login-qr.png
+*.restart-pending
+bot_token
+sum-inline.env

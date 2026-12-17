@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/musemaid-core",
+    "crates/musemaid-plugins",
+    "crates/musemaid-telegram",
+    "crates/musemaid",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+
+[profile.release]
+# Userbot runs unattended for months; favour size + debuggability over
+# the last few percent of speed.
+opt-level = 2
+debug = 1

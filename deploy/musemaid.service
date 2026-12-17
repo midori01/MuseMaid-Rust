@@ -1,0 +1,30 @@
+[Unit]
+Description=MuseMaid-Rust Telegram Utility Daemon (Muse VM)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hatch/musemaid-deploy
+ExecStart=/home/hatch/musemaid-deploy/bin/musemaid --run --config /home/hatch/musemaid-deploy/musemaid.toml --session /home/hatch/musemaid-deploy/data/musemaid.session --state /home/hatch/musemaid-deploy/data/musemaid-state.txt --autochangename
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+UMask=0077
+# Muse VM egress is HTTP CONNECT only. grammers speaks SOCKS5, so the
+# binary starts its in-process SOCKS5->HTTP CONNECT bridge from the
+# [proxy] kind="http" config; these env vars cover any other HTTP use
+# (and UpstreamProxy::from_env credential pickup).
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/home/hatch
+Environment=MUSEMAID_SUM_DIR=/home/hatch/musemaid-deploy/data/sum
+Environment=http_proxy=http://hatch-egress-proxy:3128
+Environment=https_proxy=http://hatch-egress-proxy:3128
+Environment=HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
+Environment=NO_PROXY=localhost,127.0.0.1
+Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
+
+[Install]
+WantedBy=default.target

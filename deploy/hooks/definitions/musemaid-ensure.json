@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "musemaid-ensure",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/musemaid-ensure.sh",
+  "prompt": "MuseMaid-Rust watchdog event on Muse's VM. MuseMaid-Rust (- prefix, ~/musemaid-deploy, desired-state=running) is the only userbot instance on this VM; the Python version lives on kix1 — never start it without Azusa's explicit instruction (duplicate session risk). sum-inline.service serves -sum. Check `systemctl status musemaid sum-inline` and recent journal lines, verify recovery, report to Azusa in Chinese briefly: what happened, current state, anything he needs to do. Do not copy session files anywhere.",
+  "poll_interval_secs": 60,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "main"
+  },
+  "presentation_locale": "ja-JP",
+  "created_at_ms": 1797316434356,
+  "updated_at_ms": 1797316436131
+}

@@ -1,0 +1,91 @@
+# MuseMaid-Rust
+
+A Telegram userbot in Rust: 9 plugins + built-in modules compiled
+into one binary, grammers-based MTProto, command prefix `-`,
+English UI. Licensed GPL-3.0-or-later (see Cargo.toml).
+
+**Positioning: it runs on the Muse VM.** The Muse VM is the
+canonical home of this source tree (`~/workspace/musemaid-rust`)
+and of the running instance (`~/musemaid-deploy`). The Python
+version lives on a separate host (kix1); the two never run the same
+session. Switching hosts means: stop one, start the other.
+
+## Layout
+
+```
+crates/
+  musemaid-core/      config (TOML + legacy config.yml), command parser,
+                 plugin trait / registry / dispatch
+  musemaid-plugins/   plugin + built-in logic (dc, ip, sum, dme, …)
+  musemaid-telegram/  grammers-client 0.12 adapter, updates -> dispatch
+  musemaid/           daemon binary + `login` binary (QR / phone / 2FA)
+deploy/          systemd units, ensure script, hook templates,
+                 sum-inline bot, config example (see deploy/README.md)
+```
+
+Cut on purpose (no runtime plugin system): `.py` plugin hot-load /
+apt marketplace, hot reload (`-restart` instead), `-eval`, Web
+backend. Plugins are compiled in; changing one means rebuild +
+restart.
+
+## Build & test
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+export http_proxy=http://hatch-egress-proxy:3128 https_proxy=http://hatch-egress-proxy:3128
+mkdir -p target/tmp   # /tmp is a small tmpfs; build temp on disk
+TMPDIR="$PWD/target/tmp" cargo test --workspace --all-features
+TMPDIR="$PWD/target/tmp" cargo build --release --workspace --features musemaid/login
+```
+
+`--features musemaid/login` is **required** for the deployed daemon
+binary; without it the binary has no Telegram transport and the
+service crash-loops.
+
+## Deploy on the Muse VM
+
+Full detail in [deploy/README.md](deploy/README.md). Short version:
+
+```sh
+mkdir -p ~/musemaid-deploy/{bin,data}
+cp target/release/musemaid target/release/login ~/musemaid-deploy/bin/
+cp deploy/musemaid.toml.example ~/musemaid-deploy/musemaid.toml  # fill api_id/api_hash, chmod 600
+cd ~/musemaid-deploy
+./bin/login --config ./musemaid.toml --session ./data/musemaid.session
+# QR login by default (Telegram -> Settings -> Devices -> Link);
+# --method phone for phone+code, --qr-web for a local QR page,
+# --password-file for background 2FA input.
+echo running > ~/musemaid-deploy/desired-state
+~/workspace/musemaid-rust/deploy/ensure.sh
+```
+
+The Muse VM restarts often and wipes `/etc` units, so keepalive is
+part of the design: a Muse hook (`deploy/hooks/`, install to
+`~/hooks/`) polls every 60s and runs `ensure.sh`, which
+reinstalls the systemd units (`musemaid.service`,
+`sum-inline.service`), restores fastfetch, and restarts the daemon
+whenever `desired-state` says `running`.
+
+## `-sum` (Muse-native)
+
+`-sum [n] [zh|en|ja]` summarizes recent chat messages. This
+project is tailor-made for Muse, so `-sum` works directly in
+this deployment: the summary is produced by Muse subagents via
+the hook below. RichMessage folding delivery needs Telegram
+Premium on the user account, or the inline bot handler.
+
+1. the Muse hook + subagent backend (`deploy/hooks/`:
+   `musemaid-sum` watches the sum IPC dir
+   `~/musemaid-deploy/data/sum` — override with `MUSEMAID_SUM_DIR` —
+   and a Muse subagent writes `<id>.result.json` + brief image), and
+2. the inline bot handler `sum-inline.service`
+   (`deploy/sum_inline_bot.py`, token in `data/sum/bot_token`),
+   which delivers the collapsible RichMessage without Premium.
+
+If the inline bot token is missing, `-sum` replies immediately
+that it is unavailable instead of hanging.
+
+## Acknowledgments
+
+Originally inspired by, and plugin behavior ported from, the Python
+[PagerMaid-Pyro](https://github.com/TeamPGM/PagerMaid-Pyro) project.
