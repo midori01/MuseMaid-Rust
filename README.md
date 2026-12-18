@@ -100,6 +100,20 @@ Premium on the user account, or the inline bot handler.
 If the inline bot token is missing, `-sum` replies immediately
 that it is unavailable instead of hanging.
 
+Public `-sum`: set `sum_public_chat_ids` (or bootstrap with
+`sum_public_chat_titles`, exact match; the id is resolved and
+logged at startup — then pin the id) to let any non-bot member
+of those groups trigger `-sum` there. Only `sum` is opened;
+every other command stays owner/sudo-only. Owner-triggered
+`-sum` is posted as the owner (inline flow); member-triggered
+`-sum` is posted by the bot itself via Bot API (waiting reply,
+summary, brief image), so **the bot must be added to that
+group** (privacy mode can stay on: the userbot sees the
+trigger and fetches history, the bot only posts). Public
+requests are capped (`sum_public_max_n`,
+default 200), one at a time, with global/per-user cooldowns
+(default 300s/900s); excess requests are dropped silently.
+
 ## Acknowledgments
 
 Originally inspired by, and plugin behavior ported from, the Python

@@ -24,8 +24,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use grammers_client::media::Media;
@@ -160,10 +161,13 @@ pub struct Invocation {
     pub sender_last_name: Option<String>,
     pub sender_username: Option<String>,
     pub sender_is_bot: bool,
+    pub is_group_chat: bool,
     /// Triggered by the account owner.
     pub is_self: bool,
     /// Triggered by a sudo user/chat (not the owner).
     pub via_sudo: bool,
+    /// Admitted only by public-sum allowlist (caps apply).
+    pub public_sum: bool,
     pub self_id: i64,
     pub reply_to_message_id: Option<i32>,
     pub reply: Option<ReplySnapshot>,
@@ -586,10 +590,72 @@ impl SudoAuthorizer for NoSudo {
 pub struct MessageFacts<'a> {
     pub text: &'a str,
     pub chat_id: i64,
+    pub chat_title: Option<&'a str>,
     pub sender_id: i64,
+    pub sender_is_bot: bool,
+    pub is_group_chat: bool,
     pub is_self: bool,
     pub via_bot: bool,
     pub forwarded: bool,
+    pub edited: bool,
+}
+
+/// Chats where any non-bot member may trigger `-sum` (and only
+/// `-sum`), without sudo. From config `sum_public_chat_ids` /
+/// `sum_public_chat_titles`; empty = feature off. The summary
+/// is still produced and posted by the owner account (inline
+/// bot stays owner-only), so members gain no other access.
+#[derive(Debug, Clone, Default)]
+pub struct PublicSumPolicy {
+    pub chat_ids: Vec<i64>,
+    pub chat_titles: Vec<String>,
+    /// Title allowlist not yet resolved against the dialog list
+    /// (warm-up still running concurrently with the update
+    /// loop). Title matching stays off until warm-up resolves
+    /// it, so an ambiguous title cannot admit a same-titled
+    /// group during the warm-up window; pinned `chat_ids`
+    /// match immediately regardless.
+    pub titles_pending: bool,
+}
+
+impl PublicSumPolicy {
+    fn allows(&self, facts: &MessageFacts<'_>, command_name: &str) -> bool {
+        command_name == "sum"
+            && facts.chat_id < 0
+            && facts.is_group_chat
+            && facts.sender_id > 0
+            && !facts.sender_is_bot
+            && !facts.edited
+            && (self.chat_ids.contains(&facts.chat_id)
+                || (!self.titles_pending
+                    && facts
+                        .chat_title
+                        .map_or(false, |t| self.chat_titles.iter().any(|x| x == t))))
+    }
+}
+
+/// Loose `-sum` shape check for diagnostics only (never gates
+/// execution): trimmed text, either command prefix, then
+/// case-insensitive `sum` as a whole word. Catches triggers the
+/// strict gate would drop (leading space, `-SUM`, sudo prefix)
+/// so a missed trigger always leaves a log line.
+pub fn looks_like_sum(text: &str, prefix: &str, sudo_prefix: &str) -> bool {
+    let text = text.trim_start();
+    let rest = [prefix, sudo_prefix]
+        .iter()
+        .filter(|p| !p.is_empty())
+        .find_map(|p| text.strip_prefix(p));
+    let Some(rest) = rest else { return false };
+    let rest = rest.trim_start();
+    if !rest.as_bytes().get(..3).map_or(false, |b| b.eq_ignore_ascii_case(b"sum")) {
+        return false;
+    }
+    // Whole word: `-summary` is some other command, not a
+    // missed `-sum`.
+    rest[3..]
+        .chars()
+        .next()
+        .map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,6 +663,9 @@ pub enum GateDecision {
     Run {
         command: ParsedCommand,
         via_sudo: bool,
+        /// Non-owner admitted only by the public-sum allowlist
+        /// (not sudo): handler applies caps + rate limits.
+        public_sum: bool,
     },
     Ignore(&'static str),
 }
@@ -612,6 +681,7 @@ pub fn gate(
     registry: &CommandRegistry,
     authorizer: &dyn SudoAuthorizer,
     resolve_alias: &dyn Fn(&str) -> Option<String>,
+    public_sum: &PublicSumPolicy,
 ) -> GateDecision {
     if facts.via_bot {
         return GateDecision::Ignore("via_bot");
@@ -643,7 +713,9 @@ pub fn gate(
     if entry.meta.privates_only && is_group {
         return GateDecision::Ignore("privates_only");
     }
+    let public = via_sudo && public_sum.allows(facts, &command.name);
     if via_sudo
+        && !public
         && !authorizer.authorize(
             facts.sender_id,
             facts.chat_id,
@@ -652,7 +724,19 @@ pub fn gate(
     {
         return GateDecision::Ignore("sudo_not_authorized");
     }
-    GateDecision::Run { command, via_sudo }
+    // Sudo-authorized users are not public even in allowlisted
+    // chats: no cap/cooldown for them.
+    let public_sum = public
+        && !authorizer.authorize(
+            facts.sender_id,
+            facts.chat_id,
+            &entry.meta.permission_name(),
+        );
+    GateDecision::Run {
+        command,
+        via_sudo,
+        public_sum,
+    }
 }
 
 // ------------------------------------------------------------------
@@ -777,6 +861,20 @@ impl Transport {
                 .await
                 .map(|_| ())
         }
+    }
+
+    /// Edit one of our own messages by id (e.g. the public-sum
+    /// waiting reply, which is not the command message).
+    pub async fn edit_message_id(
+        &self,
+        peer: PeerRef,
+        message_id: i32,
+        text: &str,
+    ) -> Result<(), String> {
+        self.client
+            .edit_message(peer, message_id, markdown_input(text))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn send_rich_html(
@@ -1438,6 +1536,13 @@ async fn run(
         system_version: std::env::consts::OS.to_string(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         proxy_url,
+        // Default is 100: during startup warm-up / reconnect
+        // bursts the socket queue fills faster than the update
+        // loop drains it and grammers drops updates silently
+        // (a live public -sum was lost this way, 2026-12-18).
+        // 10000 absorbs minutes of burst; each queued update is
+        // small and the loop drains continuously.
+        updates_channel_capacity: NonZeroUsize::new(10_000).unwrap(),
         ..Default::default()
     };
     let pool = SenderPool::with_configuration(Arc::clone(&session), api_id as i32, params);
@@ -1531,29 +1636,21 @@ async fn run_loop(
         .with_restart_state_path(options.restart_state_path.clone())
         .with_restart_en(options.restart_en);
 
-    if options.warm_dialogs {
-        let mut dialogs = client.iter_dialogs();
-        let mut count = 0usize;
-        loop {
-            match dialogs.next().await {
-                Ok(Some(_)) => count += 1,
-                Ok(None) => break,
-                Err(e) => {
-                    eprintln!("musemaid: dialog warm-up stopped after {count}: {e}");
-                    break;
-                }
-            }
-        }
-        eprintln!("musemaid: warmed peer cache from {count} dialogs");
-    }
-
-    // Python startup hook (`process_exit(start=True)`): if the
-    // previous process exited via ~restart, edit its message to
-    // the restart-complete text. Best-effort; never block startup.
-    if let Some(path) = &options.restart_state_path {
-        if let Some(pending) = take_restart_pending(path) {
-            complete_restart_edit(client, session, &pending).await;
-        }
+    // Public -sum policy is shared with the dialog warm-up
+    // task: pinned chat_ids admit immediately, title resolution
+    // updates the policy when warm-up finishes.
+    let public_sum = Arc::new(RwLock::new(PublicSumPolicy {
+        chat_ids: options.config.sum_public_chat_ids.clone(),
+        chat_titles: options.config.sum_public_chat_titles.clone(),
+        titles_pending: options.warm_dialogs
+            && !options.config.sum_public_chat_titles.is_empty(),
+    }));
+    {
+        let policy = public_sum.read().unwrap();
+        eprintln!(
+            "musemaid: public -sum chats {:?} titles {:?} titles_pending {}",
+            policy.chat_ids, policy.chat_titles, policy.titles_pending
+        );
     }
 
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1568,13 +1665,76 @@ async fn run_loop(
 
     let registry = Arc::new(registry);
     let in_flight: Arc<Mutex<HashSet<(i64, i32)>>> = Arc::new(Mutex::new(HashSet::new()));
+    // Start consuming live updates BEFORE warming dialogs.
+    // Warm-up (iter_dialogs over hundreds of dialogs) takes
+    // ~a minute and advances session channel pts; while it ran
+    // first, live updates queued in the socket mpsc, overflowed
+    // it, or were skipped by pts — silently (2026-12-18: a
+    // public -sum 3 minutes after restart never arrived).
+    //
+    // catch_up: false for the same reason: grammers catch-up
+    // serially runs getChannelDifference for every channel
+    // before consuming the live socket queue, blocking live
+    // commands for minutes after every restart. This is an
+    // interactive command bot, not a sync client: commands sent
+    // while it was down are stale by definition, and the 300s
+    // freshness guard in handle_message would discard replayed
+    // ones anyway. Trade-off accepted: downtime commands are
+    // not replayed.
     let mut updates = client
-        .stream_updates(updates_rx, UpdatesConfiguration { catch_up: true })
+        .stream_updates(updates_rx, UpdatesConfiguration { catch_up: false })
         .await
         .map_err(|e| RuntimeError::Failed(format!("stream_updates: {e}")))?;
+    eprintln!(
+        "musemaid: update stream started at unix {} (catch_up=false)",
+        unix_now()
+    );
     let prefix = options.prefix().to_string();
     let sudo_prefix = options.sudo_prefix.clone();
     let mut handler_tasks = tokio::task::JoinSet::new();
+
+    // Warm the peer cache concurrently with the update loop;
+    // it must never gate live command handling again.
+    let warm_task = if options.warm_dialogs {
+        let client = client.clone();
+        let public_sum = Arc::clone(&public_sum);
+        Some(tokio::spawn(async move {
+            warm_dialogs(client, public_sum).await;
+        }))
+    } else {
+        None
+    };
+    let mut first_update_logged = false;
+
+    // Pump the update stream in its own task; NEVER select!
+    // against `updates.next()` directly. grammers' next() is
+    // not cancellation-safe: it first advances the message-box
+    // pts/seq for a whole batch, then awaits build_peer_map
+    // (session DB writes) before returning the first update.
+    // Cancelling it in that window (our old 200ms signal-poll
+    // select did, whenever peer-map building ran long — e.g.
+    // while dialog warm-up contended for the session DB)
+    // silently drops the entire batch with pts already
+    // advanced, so it never re-arrives. That ate public -sum
+    // triggers on 2026-12-18 three times. Channel recv, by
+    // contrast, is cancellation-safe.
+    let (update_tx, mut update_rx) =
+        tokio::sync::mpsc::channel::<Result<Update, String>>(1024);
+    let pump_task = tokio::spawn(async move {
+        loop {
+            let item = updates.next().await.map_err(|e| e.to_string());
+            let failed = item.is_err();
+            if update_tx.send(item).await.is_err() {
+                break;
+            }
+            if failed {
+                // Brief pause so a persistent stream error
+                // cannot spin; the receiver logs it.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        updates
+    });
 
     install_signal_handlers();
     loop {
@@ -1583,14 +1743,25 @@ async fn run_loop(
                 eprintln!("musemaid: signal received, shutting down");
                 break;
             }
-            update = updates.next() => {
+            update = update_rx.recv() => {
                 let update = match update {
-                    Ok(u) => u,
-                    Err(e) => {
+                    Some(Ok(u)) => u,
+                    Some(Err(e)) => {
                         eprintln!("musemaid: update stream error: {e}");
                         continue;
                     }
+                    None => {
+                        eprintln!("musemaid: update pump ended");
+                        break;
+                    }
                 };
+                if !first_update_logged {
+                    first_update_logged = true;
+                    eprintln!(
+                        "musemaid: first update received at unix {}",
+                        unix_now()
+                    );
+                }
                 let (message, edited) = match update {
                     Update::NewMessage(m) => (m.into_inner(), false),
                     Update::MessageEdited(m) => (m.into_inner(), true),
@@ -1604,11 +1775,13 @@ async fn run_loop(
                 let in_flight = Arc::clone(&in_flight);
                 let prefix = prefix.clone();
                 let sudo_prefix = sudo_prefix.clone();
+                let public_sum = Arc::clone(&public_sum);
                 handler_tasks.spawn(async move {
                     handle_message(
                         message, edited, self_id, &prefix, &sudo_prefix,
                         &registry, authorizer.as_ref(), resolve_alias.as_ref(),
                         on_incoming.as_ref(), &transport, &in_flight,
+                        public_sum.as_ref(),
                     ).await;
                 });
             }
@@ -1621,8 +1794,18 @@ async fn run_loop(
     }
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Err(e) = updates.sync_update_state().await {
-        eprintln!("musemaid: sync_update_state failed: {e}");
+    // Closing the receiver makes the pump's next send fail and
+    // hand the stream back for state sync; bound the wait so a
+    // pump blocked in next() cannot hang shutdown.
+    drop(update_rx);
+    match tokio::time::timeout(Duration::from_secs(5), pump_task).await {
+        Ok(Ok(updates)) => {
+            if let Err(e) = updates.sync_update_state().await {
+                eprintln!("musemaid: sync_update_state failed: {e}");
+            }
+        }
+        Ok(Err(e)) => eprintln!("musemaid: update pump failed: {e}"),
+        Err(_) => eprintln!("musemaid: update pump did not stop in 5s; abandoning state sync"),
     }
     while let Some(res) = handler_tasks.join_next().await {
         if let Err(e) = res {
@@ -1630,7 +1813,83 @@ async fn run_loop(
         }
     }
     job_tasks.abort_all();
+    if let Some(warm_task) = warm_task {
+        warm_task.abort();
+    }
     Ok(())
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Warm the session peer cache via iter_dialogs and resolve the
+/// public -sum title allowlist into chat ids. Runs concurrently
+/// with the update loop (spawned by run_loop); pinned chat_ids
+/// already work before this finishes, title matching turns on
+/// only once resolution completes here.
+async fn warm_dialogs(client: Client, public_sum: Arc<RwLock<PublicSumPolicy>>) {
+    let titles: Vec<String> = public_sum.read().unwrap().chat_titles.clone();
+    let mut dialogs = client.iter_dialogs();
+    let mut count = 0usize;
+    let mut title_matches: Vec<(String, i64)> = Vec::new();
+    loop {
+        match dialogs.next().await {
+            Ok(Some(dialog)) => {
+                count += 1;
+                if let Peer::Group(group) = dialog.peer() {
+                    if let Some(title) = group.title() {
+                        if titles.iter().any(|t| t == title) {
+                            if let Some(id) = group.id().bot_api_dialog_id() {
+                                title_matches.push((title.to_string(), id));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("musemaid: dialog warm-up stopped after {count}: {e}");
+                break;
+            }
+        }
+    }
+    eprintln!("musemaid: warmed peer cache from {count} dialogs");
+    // Title allowlist is bootstrap only: resolve to ids at
+    // startup, then titles stop matching (a later rename must
+    // not grant access). Ambiguous titles fail closed.
+    if titles.is_empty() {
+        return;
+    }
+    let mut policy = public_sum.write().unwrap();
+    policy.titles_pending = false;
+    match title_matches.len() {
+        0 => eprintln!(
+            "musemaid: public -sum title(s) {:?} not found in dialogs; title matching stays on",
+            policy.chat_titles
+        ),
+        1 => {
+            let (title, id) = &title_matches[0];
+            eprintln!("musemaid: public -sum chat {title:?} id {id}");
+            if !policy.chat_ids.contains(id) {
+                policy.chat_ids.push(*id);
+            }
+            policy.chat_titles.clear();
+        }
+        n => {
+            eprintln!(
+                "musemaid: public -sum title matched {n} groups {title_matches:?}; refusing title allowlist, pin sum_public_chat_ids"
+            );
+            policy.chat_titles.clear();
+        }
+    }
+    eprintln!(
+        "musemaid: public -sum chats {:?} titles {:?} (after warm-up)",
+        policy.chat_ids, policy.chat_titles
+    );
 }
 
 /// Startup half of `-restart`: resolve the chat peer (session
@@ -1695,6 +1954,7 @@ async fn handle_message(
     on_incoming: &(dyn Fn(i64) -> IncomingDecision + Send + Sync),
     transport: &Transport,
     in_flight: &Mutex<HashSet<(i64, i32)>>,
+    public_sum: &RwLock<PublicSumPolicy>,
 ) {
     let chat_id = message
         .peer_id()
@@ -1711,6 +1971,37 @@ async fn handle_message(
             .sender_id()
             .and_then(|id| id.bare_id())
             .is_some_and(|id| id == self_id);
+    let msg_date = message.date().as_second();
+    let now = unix_now();
+    let age_secs = now - msg_date;
+    let sum_shaped = looks_like_sum(message.text(), prefix, sudo_prefix);
+    if sum_shaped {
+        // Every -sum-shaped message that reaches us leaves a
+        // trace, whatever the gate/freshness/limiter decides
+        // later; absence of this line means the update itself
+        // never arrived (stream/queue problem), not a policy
+        // rejection. Text truncated: args are short, abuse
+        // need not fill the journal.
+        let text: String = message.text().chars().take(200).collect();
+        eprintln!(
+            "musemaid: -sum seen chat {chat_id} msg {} sender {sender_id} \
+             date {msg_date} age_secs {age_secs} edited {edited} self {is_self} text {text:?}",
+            message.id()
+        );
+    }
+    // Snapshot the policy: warm-up may update it concurrently;
+    // one consistent view per message is enough.
+    let public_sum = public_sum.read().unwrap().clone();
+    if !edited && public_sum.chat_ids.contains(&chat_id) {
+        // Delivery proof for the public-sum group: if a -sum
+        // is missing here, the update never arrived; if it is
+        // here but no trigger followed, the gate/limiter did it.
+        let text: String = message.text().chars().take(80).collect();
+        eprintln!(
+            "musemaid: public-sum chat message msg {} sender {sender_id} age_secs {age_secs} text {text:?}",
+            message.id()
+        );
+    }
 
     // Ghost/deny incoming handling (not for own or edited msgs).
     if !edited && !is_self {
@@ -1727,36 +2018,79 @@ async fn handle_message(
         }
     }
 
+    let (chat_kind0, chat_title, _) = chat_facts(message.peer());
+    // A pinned public-sum chat id is operator-verified as a
+    // group; don't let a missing/odd peer object in the update
+    // (peer() == None) silently veto the trigger.
+    let is_group_chat = matches!(chat_kind0, ChatKind::Group | ChatKind::Supergroup)
+        || public_sum.chat_ids.contains(&chat_id);
+    let sender_is_bot = matches!(message.sender(), Some(Peer::User(u)) if u.is_bot());
     let facts = MessageFacts {
         text: message.text(),
         chat_id,
+        chat_title: chat_title.as_deref(),
         sender_id,
+        sender_is_bot,
+        is_group_chat,
         is_self,
         via_bot: message.via_bot_id().is_some(),
         forwarded: message.forward_header().is_some(),
+        edited,
     };
-    let (command, via_sudo) = match gate(
+    let (command, via_sudo, public_sum_flag) = match gate(
         &facts,
         prefix,
         sudo_prefix,
         registry,
         authorizer,
         resolve_alias,
+        &public_sum,
     ) {
-        GateDecision::Run { command, via_sudo } => (command, via_sudo),
-        GateDecision::Ignore(_) => return,
+        GateDecision::Run {
+            command,
+            via_sudo,
+            public_sum,
+        } => (command, via_sudo, public_sum),
+        GateDecision::Ignore(reason) => {
+            // Diagnose missed public -sum triggers: log any
+            // sum-shaped command that the gate dropped.
+            if sum_shaped {
+                eprintln!(
+                    "musemaid: -sum ignored ({reason}) chat {chat_id} msg {} kind {chat_kind0:?} \
+                     title {:?} sender {sender_id} bot {sender_is_bot} self {is_self} \
+                     edited {edited} via_bot {} forwarded {} age_secs {age_secs} text {:?}",
+                    message.id(),
+                    chat_title.as_deref().unwrap_or("?"),
+                    facts.via_bot,
+                    facts.forwarded,
+                    facts.text,
+                );
+            }
+            return;
+        }
     };
     let Some(entry) = registry.get(&command.name) else {
         return;
     };
+    if command.name == "sum" {
+        eprintln!(
+            "musemaid: -sum gate run chat {chat_id} msg {} ({:?}) sender {sender_id} \
+             via_sudo {via_sudo} public_sum {public_sum_flag} self {is_self} age_secs {age_secs}",
+            message.id(),
+            chat_title.as_deref().unwrap_or("?")
+        );
+    }
 
-    // Freshness: never execute stale commands replayed by
-    // catch-up after downtime (edited old commands included).
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if !edited && message.date().as_second() < now - 300 {
+    // Freshness: never execute stale commands replayed after
+    // downtime (catch-up is off, but reconnects can still
+    // deliver old updates).
+    if !edited && msg_date < now - 300 {
+        eprintln!(
+            "musemaid: command dropped (stale) name {} chat {chat_id} msg {} \
+             sender {sender_id} date {msg_date} age_secs {age_secs}",
+            command.name,
+            message.id()
+        );
         return;
     }
     // One execution per message, ever (in-process): own result
@@ -1765,12 +2099,18 @@ async fn handle_message(
         let mut guard = in_flight.lock().unwrap();
         if guard.len() > 10000 { guard.clear(); }
         if !guard.insert((chat_id, message.id())) {
+            eprintln!(
+                "musemaid: command dropped (duplicate) name {} chat {chat_id} msg {} \
+                 sender {sender_id} edited {edited} age_secs {age_secs}",
+                command.name,
+                message.id()
+            );
             return;
         }
     }
     let result = dispatch(
-        &message, command, via_sudo, is_self, self_id, sender_id, chat_id,
-        &entry, transport,
+        &message, command, via_sudo, public_sum_flag, is_self, self_id, sender_id,
+        chat_id, &entry, transport,
     )
     .await;
     if let Err(e) = result {
@@ -1783,6 +2123,7 @@ async fn dispatch(
     message: &Message,
     command: ParsedCommand,
     via_sudo: bool,
+    public_sum: bool,
     is_self: bool,
     self_id: i64,
     sender_id: i64,
@@ -1837,8 +2178,10 @@ async fn dispatch(
         sender_last_name: sender_last,
         sender_username,
         sender_is_bot,
+        is_group_chat: matches!(chat_kind, ChatKind::Group | ChatKind::Supergroup),
         is_self,
         via_sudo,
+        public_sum,
         self_id,
         reply_to_message_id: message.reply_to_message_id(),
         reply,
@@ -2350,6 +2693,7 @@ mod tests {
     fn registry() -> CommandRegistry {
         let mut r = CommandRegistry::new();
         r.register(CommandMeta::new("dc", "dc"), Arc::new(EchoHandler));
+        r.register(CommandMeta::new("sum", "sum"), Arc::new(EchoHandler));
         r.register(
             CommandMeta::new("sh", "shell").need_admin(true).builtin(),
             Arc::new(EchoHandler),
@@ -2372,10 +2716,14 @@ mod tests {
         MessageFacts {
             text,
             chat_id: -1001,
+            chat_title: Some("Group"),
             sender_id: if is_self { 42 } else { 7 },
+            sender_is_bot: false,
+            is_group_chat: true,
             is_self,
             via_bot: false,
             forwarded: false,
+            edited: false,
         }
     }
 
@@ -2387,8 +2735,8 @@ mod tests {
     fn own_dash_command_runs_tilde_does_not() {
         let r = registry();
         let auth = AllowList(vec![]);
-        match gate(&facts("-dc", true), "-", "-", &r, &auth, &no_alias) {
-            GateDecision::Run { command, via_sudo } => {
+        match gate(&facts("-dc", true), "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()) {
+            GateDecision::Run { command, via_sudo, .. } => {
                 assert_eq!(command.name, "dc");
                 assert!(!via_sudo);
             }
@@ -2396,11 +2744,11 @@ mod tests {
         }
         // Old `~` prefix no longer triggers.
         assert_eq!(
-            gate(&facts("~dc", true), "-", "-", &r, &auth, &no_alias),
+            gate(&facts("~dc", true), "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("not_a_command")
         );
         assert_eq!(
-            gate(&facts("-nope", true), "-", "-", &r, &auth, &no_alias),
+            gate(&facts("-nope", true), "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("unknown_command")
         );
     }
@@ -2410,11 +2758,11 @@ mod tests {
         let r = registry();
         let nobody = AllowList(vec![]);
         assert_eq!(
-            gate(&facts("-dc", false), "-", "-", &r, &nobody, &no_alias),
+            gate(&facts("-dc", false), "-", "-", &r, &nobody, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("sudo_not_authorized")
         );
         let sudo = AllowList(vec![7]);
-        match gate(&facts("-sh ls", false), "-", "-", &r, &sudo, &no_alias) {
+        match gate(&facts("-sh ls", false), "-", "-", &r, &sudo, &no_alias, &PublicSumPolicy::default()) {
             GateDecision::Run { via_sudo, .. } => assert!(via_sudo),
             other => panic!("expected Run, got {other:?}"),
         }
@@ -2426,25 +2774,99 @@ mod tests {
     }
 
     #[test]
+    fn public_sum_only_in_allowlisted_group() {
+        let r = registry();
+        let nobody = AllowList(vec![]);
+        let policy = PublicSumPolicy {
+            chat_ids: vec![-1001],
+            chat_titles: vec![],
+            ..Default::default()
+        };
+        // Member -sum in allowlisted group runs without sudo.
+        match gate(&facts("-sum 50", false), "-", "-", &r, &nobody, &no_alias, &policy) {
+            GateDecision::Run { command, via_sudo, .. } => {
+                assert_eq!(command.name, "sum");
+                assert!(via_sudo);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+        // Other commands stay sudo-gated in the same group.
+        assert_eq!(
+            gate(&facts("-dc", false), "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        // Same command in another group: denied.
+        let mut other_chat = facts("-sum", false);
+        other_chat.chat_id = -2002;
+        assert_eq!(
+            gate(&other_chat, "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        // Title allowlist works; bots and edits do not.
+        let by_title = PublicSumPolicy {
+            chat_ids: vec![],
+            chat_titles: vec!["Group".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            gate(&facts("-sum", false), "-", "-", &r, &nobody, &no_alias, &by_title),
+            GateDecision::Run { .. }
+        ));
+        let mut bot = facts("-sum", false);
+        bot.sender_is_bot = true;
+        assert_eq!(
+            gate(&bot, "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        let mut edited = facts("-sum", false);
+        edited.edited = true;
+        assert_eq!(
+            gate(&edited, "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        // Anonymous admin / send-as-channel: sender_id <= 0.
+        let mut anon = facts("-sum", false);
+        anon.sender_id = -1001;
+        assert_eq!(
+            gate(&anon, "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        // Channel with matching title is not a group chat.
+        let mut channel = facts("-sum", false);
+        channel.is_group_chat = false;
+        assert_eq!(
+            gate(&channel, "-", "-", &r, &nobody, &no_alias, &by_title),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        // Private chat never public.
+        let mut private = facts("-sum", false);
+        private.chat_id = 7;
+        assert_eq!(
+            gate(&private, "-", "-", &r, &nobody, &no_alias, &policy),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+    }
+
+    #[test]
     fn via_bot_forwarded_and_groups_only_are_ignored() {
         let r = registry();
         let auth = AllowList(vec![7]);
         let mut f = facts("-dc", true);
         f.via_bot = true;
         assert_eq!(
-            gate(&f, "-", "-", &r, &auth, &no_alias),
+            gate(&f, "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("via_bot")
         );
         f.via_bot = false;
         f.forwarded = true;
         assert_eq!(
-            gate(&f, "-", "-", &r, &auth, &no_alias),
+            gate(&f, "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("forwarded")
         );
         let mut private = facts("-nmsl", true);
         private.chat_id = 42;
         assert_eq!(
-            gate(&private, "-", "-", &r, &auth, &no_alias),
+            gate(&private, "-", "-", &r, &auth, &no_alias, &PublicSumPolicy::default()),
             GateDecision::Ignore("groups_only")
         );
     }
@@ -2454,7 +2876,7 @@ mod tests {
         let r = registry();
         let auth = AllowList(vec![]);
         let alias = |name: &str| (name == "d").then(|| "dc".to_string());
-        match gate(&facts("-d force", true), "-", "-", &r, &auth, &alias) {
+        match gate(&facts("-d force", true), "-", "-", &r, &auth, &alias, &PublicSumPolicy::default()) {
             GateDecision::Run { command, .. } => {
                 assert_eq!(command.name, "dc");
                 assert_eq!(command.raw_args, "force");
@@ -2581,5 +3003,43 @@ mod tests {
     fn duplicate_registration_panics() {
         let mut r = registry();
         r.register(CommandMeta::new("dc", "again"), Arc::new(EchoHandler));
+    }
+
+    #[test]
+    fn looks_like_sum_loose_match() {
+        assert!(looks_like_sum("-sum", "-", "-"));
+        assert!(looks_like_sum("  -sum 50 zh", "-", "-"));
+        assert!(looks_like_sum("-SUM", "-", "-"));
+        assert!(looks_like_sum("/Sum 10", "-", "/"));
+        assert!(looks_like_sum("-sum@somebot", "-", "-"));
+        assert!(!looks_like_sum("-summary", "-", "-"));
+        assert!(!looks_like_sum("-sumx", "-", "-"));
+        assert!(!looks_like_sum("sum", "-", "-"));
+        assert!(!looks_like_sum("-dc", "-", "-"));
+        assert!(!looks_like_sum("", "-", "-"));
+        assert!(!looks_like_sum("-s\u{fc}m", "-", "-"));
+    }
+
+    #[test]
+    fn public_sum_title_pending_until_warm_resolves() {
+        let r = registry();
+        let nobody = AllowList(vec![]);
+        // Warm-up still running: title match off (ambiguous
+        // title must not admit yet), pinned id already on.
+        let pending = PublicSumPolicy {
+            chat_ids: vec![-1001],
+            chat_titles: vec!["Group".into()],
+            titles_pending: true,
+        };
+        let mut by_title_chat = facts("-sum", false);
+        by_title_chat.chat_id = -2002;
+        assert_eq!(
+            gate(&by_title_chat, "-", "-", &r, &nobody, &no_alias, &pending),
+            GateDecision::Ignore("sudo_not_authorized")
+        );
+        assert!(matches!(
+            gate(&facts("-sum", false), "-", "-", &r, &nobody, &no_alias, &pending),
+            GateDecision::Run { public_sum: true, .. }
+        ));
     }
 }

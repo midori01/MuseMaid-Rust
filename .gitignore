@@ -12,3 +12,4 @@ login-qr.png
 *.restart-pending
 bot_token
 sum-inline.env
+__pycache__/

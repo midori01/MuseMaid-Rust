@@ -46,6 +46,8 @@
 use crate::speednext::format_timestamp_utc;
 use crate::sum_args::{parse_sum_args, SumLang};
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -66,6 +68,127 @@ pub const RICH_INPUT_MAX_CHARS: usize = 6000;
 /// Markdown fallback cap: `summary[:4000]` (chars).
 pub const MARKDOWN_MAX_CHARS: usize = 4000;
 
+/// Rate limiter for public (non-owner) `-sum` in allowlisted
+/// groups. One public summary at a time, plus global and
+/// per-user cooldowns between accepted requests, so group
+/// members cannot burn the summary backend or spam the group.
+/// Owner requests never touch this. Rejected requests are
+/// dropped silently by the handler (no reply = no spam vector).
+#[derive(Debug, Default)]
+pub struct PublicSumLimiter {
+    running: bool,
+    last_global_unix: Option<i64>,
+    last_by_user: HashMap<i64, i64>,
+}
+
+/// Why a public `-sum` was rejected by the limiter. Logged by
+/// the handler: a silently dropped trigger is indistinguishable
+/// from a lost update, which cost a debugging round on
+/// 2026-12-18.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicSumRejection {
+    /// Another public summary is already running.
+    Running,
+    /// Sender id 0 (anonymous / unresolved sender).
+    InvalidSender,
+    GlobalCooldown { remaining_secs: u64 },
+    UserCooldown { remaining_secs: u64 },
+}
+
+impl std::fmt::Display for PublicSumRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => write!(f, "already_running"),
+            Self::InvalidSender => write!(f, "invalid_sender"),
+            Self::GlobalCooldown { remaining_secs } => {
+                write!(f, "global_cooldown remaining_secs={remaining_secs}")
+            }
+            Self::UserCooldown { remaining_secs } => {
+                write!(f, "user_cooldown remaining_secs={remaining_secs}")
+            }
+        }
+    }
+}
+
+impl PublicSumLimiter {
+    /// Try to start a public summary at `now_unix`. On success
+    /// the caller must call [`Self::finish`] when done (any
+    /// outcome); cooldowns count from the accepted start.
+    pub fn try_acquire(
+        &mut self,
+        sender_id: i64,
+        now_unix: i64,
+        global_cooldown_secs: u64,
+        user_cooldown_secs: u64,
+    ) -> Result<(), PublicSumRejection> {
+        if self.running {
+            return Err(PublicSumRejection::Running);
+        }
+        if sender_id == 0 {
+            return Err(PublicSumRejection::InvalidSender);
+        }
+        let remaining = |last: Option<i64>, secs: u64| -> Option<u64> {
+            let elapsed = now_unix.saturating_sub(last?);
+            (elapsed < secs as i64).then(|| (secs as i64 - elapsed).max(0) as u64)
+        };
+        if let Some(remaining_secs) = remaining(self.last_global_unix, global_cooldown_secs) {
+            return Err(PublicSumRejection::GlobalCooldown { remaining_secs });
+        }
+        if let Some(remaining_secs) = remaining(
+            self.last_by_user.get(&sender_id).copied(),
+            user_cooldown_secs,
+        ) {
+            return Err(PublicSumRejection::UserCooldown { remaining_secs });
+        }
+        self.running = true;
+        self.last_global_unix = Some(now_unix);
+        self.last_by_user.insert(sender_id, now_unix);
+        // Bound memory: drop entries older than a day.
+        self.last_by_user.retain(|_, t| now_unix - *t < 86_400);
+        Ok(())
+    }
+
+    pub fn finish(&mut self) {
+        self.running = false;
+    }
+}
+
+/// RAII release for an acquired public-sum slot: frees the
+/// limiter on drop, including early returns and panics.
+pub struct PublicSumGuard {
+    limiter: Arc<Mutex<PublicSumLimiter>>,
+    active: bool,
+}
+
+impl PublicSumGuard {
+    pub fn acquire(
+        limiter: &Arc<Mutex<PublicSumLimiter>>,
+        sender_id: i64,
+        now_unix: i64,
+        global_cooldown_secs: u64,
+        user_cooldown_secs: u64,
+    ) -> Result<Self, PublicSumRejection> {
+        limiter.lock().unwrap().try_acquire(
+            sender_id,
+            now_unix,
+            global_cooldown_secs,
+            user_cooldown_secs,
+        )?;
+        Ok(Self {
+            limiter: Arc::clone(limiter),
+            active: true,
+        })
+    }
+}
+
+impl Drop for PublicSumGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.limiter.lock().unwrap().finish();
+        }
+    }
+}
+
 pub fn waiting_message(lang: SumLang, count: usize) -> String {
     let template = match lang {
         SumLang::Zh => "⏳ 正在总结最近 {count} 条消息并生成速报图…",
@@ -75,6 +198,17 @@ pub fn waiting_message(lang: SumLang, count: usize) -> String {
         SumLang::Ja => "⏳ 直近 {count} 件のメッセージを要約し、速報画像を生成中…",
     };
     template.replace("{count}", &count.to_string())
+}
+
+/// Immediate acknowledgement for public (group-member) -sum,
+/// sent by the bot before history is fetched, so the requester
+/// sees feedback right away. No count yet at that point.
+pub fn public_waiting_message(lang: SumLang) -> &'static str {
+    match lang {
+        SumLang::Zh => "⏳ 收到，正在总结并生成速报图…",
+        SumLang::En => "⏳ Got it — summarizing and generating the brief image…",
+        SumLang::Ja => "⏳ 受け付けました。要約と速報画像を生成中…",
+    }
 }
 
 pub fn no_messages_message(lang: SumLang) -> &'static str {
@@ -859,6 +993,60 @@ pub enum SumPollOutcome {
     Timeout,
 }
 
+
+/// One Bot-API delivery job for public `-sum`: the summary must
+/// be posted by the bot itself, not the owner account, so the
+/// handler writes jobs to `<sum_dir>/bot_outbox/<id>.json` and
+/// `sum_inline_bot.py` executes them via Bot API and writes
+/// `<id>.ack.json` (`{ok, message_id, error}`). Owner-triggered
+/// `-sum` never uses this; it keeps the inline-result flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotJob {
+    /// send_rich | send_text | edit_text | delete | send_photo
+    pub kind: &'static str,
+    pub chat_id: i64,
+    pub reply_to_message_id: Option<i64>,
+    pub message_id: Option<i64>,
+    pub rich_html: Option<String>,
+    pub text: Option<String>,
+    pub photo_path: Option<String>,
+}
+
+impl BotJob {
+    pub fn send_text(chat_id: i64, reply_to: Option<i64>, text: String) -> Self {
+        Self { kind: "send_text", chat_id, reply_to_message_id: reply_to, message_id: None, rich_html: None, text: Some(text), photo_path: None }
+    }
+    pub fn send_rich(chat_id: i64, reply_to: Option<i64>, rich_html: String, fallback_text: String) -> Self {
+        Self { kind: "send_rich", chat_id, reply_to_message_id: reply_to, message_id: None, rich_html: Some(rich_html), text: Some(fallback_text), photo_path: None }
+    }
+    /// Rich summary with the brief image embedded in the same
+    /// message (rich_html references tg://photo?id=brief).
+    pub fn send_rich_with_photo(chat_id: i64, reply_to: Option<i64>, rich_html: String, fallback_text: String, photo_path: String) -> Self {
+        Self { kind: "send_rich", chat_id, reply_to_message_id: reply_to, message_id: None, rich_html: Some(rich_html), text: Some(fallback_text), photo_path: Some(photo_path) }
+    }
+    pub fn edit_text(chat_id: i64, message_id: i64, text: String) -> Self {
+        Self { kind: "edit_text", chat_id, reply_to_message_id: None, message_id: Some(message_id), rich_html: None, text: Some(text), photo_path: None }
+    }
+    pub fn delete(chat_id: i64, message_id: i64) -> Self {
+        Self { kind: "delete", chat_id, reply_to_message_id: None, message_id: Some(message_id), rich_html: None, text: None, photo_path: None }
+    }
+    pub fn send_photo(chat_id: i64, photo_path: String) -> Self {
+        Self { kind: "send_photo", chat_id, reply_to_message_id: None, message_id: None, rich_html: None, text: None, photo_path: Some(photo_path) }
+    }
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "kind": self.kind,
+            "chat_id": self.chat_id,
+            "reply_to_message_id": self.reply_to_message_id,
+            "message_id": self.message_id,
+            "rich_html": self.rich_html,
+            "text": self.text,
+            "photo_path": self.photo_path,
+        })
+        .to_string()
+    }
+}
+
 /// File-IPC backend for the Muse hook worker. Defaults match
 /// Python; tests shrink the durations and use a temp dir (never
 /// the real `~/musemaid-deploy/data/sum`, which would trigger the
@@ -1050,6 +1238,44 @@ impl SumBackend {
     /// `finally` around the inline attempt).
     pub fn finish_delivery(&self, delivery: &SumDelivery) {
         let _ = std::fs::remove_file(self.rich_html_path(&delivery.req_id));
+    }
+
+    pub fn bot_outbox_dir(&self) -> PathBuf {
+        self.sum_dir.join("bot_outbox")
+    }
+
+    /// Submit a bot delivery job and wait for its ack
+    /// (blocking; call via spawn_blocking). Returns the sent
+    /// message id when the Bot API provides one.
+    pub fn run_bot_job(&self, job: &BotJob, timeout: Duration) -> Result<Option<i64>, String> {
+        let dir = self.bot_outbox_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let id = self.fresh_req_id();
+        let tmp = dir.join(format!("{id}.json.tmp"));
+        std::fs::write(&tmp, job.to_json()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dir.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
+        let ack_path = dir.join(format!("{id}.ack.json"));
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(content) = std::fs::read_to_string(&ack_path) {
+                let _ = std::fs::remove_file(&ack_path);
+                let v: serde_json::Value =
+                    serde_json::from_str(&content).unwrap_or(serde_json::Value::Null);
+                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                    return Ok(v.get("message_id").and_then(|x| x.as_i64()));
+                }
+                return Err(v
+                    .get("error")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("bot job failed")
+                    .to_string());
+            }
+            if Instant::now() >= deadline {
+                let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+                return Err("bot job ack timeout (is sum-inline running and the bot in the group?)".into());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Wait for the parallel brief image `<id>.jpg` until
@@ -1332,6 +1558,11 @@ mod tests {
             waiting_message(SumLang::En, 5),
             "⏳ Summarizing the last 5 messages and generating the brief image…"
         );
+        assert_eq!(
+            public_waiting_message(SumLang::Zh),
+            "⏳ 收到，正在总结并生成速报图…"
+        );
+        assert!(public_waiting_message(SumLang::En).starts_with("⏳ Got it"));
         assert_eq!(no_messages_message(SumLang::Ja), "要約できるメッセージがありません。");
         assert_eq!(empty_result_message(SumLang::Zh), "总结失败：结果为空。");
         assert_eq!(
@@ -1377,6 +1608,75 @@ mod tests {
         assert_eq!(parse_result_summary("{}"), "");
         assert_eq!(parse_result_summary("not json"), "");
         assert_eq!(parse_result_summary("{\"summary\": null}"), "");
+    }
+
+    #[test]
+    fn public_sum_limiter() {
+        let mut l = PublicSumLimiter::default();
+        assert!(l.try_acquire(7, 1000, 300, 900).is_ok());
+        // Concurrent public request rejected.
+        assert_eq!(
+            l.try_acquire(8, 1001, 300, 900),
+            Err(PublicSumRejection::Running)
+        );
+        l.finish();
+        // Global cooldown: 1000+300-1200 = 100s remaining.
+        assert_eq!(
+            l.try_acquire(8, 1200, 300, 900),
+            Err(PublicSumRejection::GlobalCooldown { remaining_secs: 100 })
+        );
+        // Global cooled, other user ok.
+        assert!(l.try_acquire(8, 1300, 300, 900).is_ok());
+        l.finish();
+        // First user still in per-user cooldown at 1600
+        // (<1000+900): 300s remaining. Global (1300+300) cooled.
+        assert_eq!(
+            l.try_acquire(7, 1600, 300, 900),
+            Err(PublicSumRejection::UserCooldown { remaining_secs: 300 })
+        );
+        assert!(l.try_acquire(7, 1900, 300, 900).is_ok());
+        l.finish();
+        assert_eq!(
+            l.try_acquire(0, 9999, 300, 900),
+            Err(PublicSumRejection::InvalidSender)
+        );
+    }
+
+    #[test]
+    fn bot_job_roundtrip() {
+        let (backend, dir) = test_backend("botjob");
+        let job = BotJob::send_rich(-1001, Some(5), "<p>x</p>".into(), "x".into());
+        // Simulate the python handler acking after seeing the job.
+        let outbox = backend.bot_outbox_dir();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Ok(entries) = std::fs::read_dir(&outbox) {
+                    for e in entries.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.ends_with(".json") && !name.ends_with(".ack.json") {
+                            let content = std::fs::read_to_string(e.path()).unwrap();
+                            assert!(content.contains("\"kind\":\"send_rich\""));
+                            assert!(content.contains("\"chat_id\":-1001"));
+                            let id = name.trim_end_matches(".json");
+                            std::fs::write(
+                                outbox.join(format!("{id}.ack.json")),
+                                "{\"ok\":true,\"message_id\":42}",
+                            )
+                            .unwrap();
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("job never appeared");
+        });
+        let mid = backend
+            .run_bot_job(&job, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(mid, Some(42));
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- Backend tests (temp dir only; never the live sum dir) ------

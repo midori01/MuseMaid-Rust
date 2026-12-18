@@ -55,6 +55,18 @@ pub struct Config {
     pub timezone: String,
     pub log_chat_id: Option<i64>,
     pub proxy: Option<ProxyConfig>,
+    /// Chats where any (non-bot) member may trigger `-sum` only.
+    /// Empty (default) = owner/sudo only, as before. Prefer chat
+    /// ids; titles are a bootstrap fallback (exact match) until
+    /// the id is known from the trigger log, then pin the id.
+    pub sum_public_chat_ids: Vec<i64>,
+    pub sum_public_chat_titles: Vec<String>,
+    /// Public `-sum` caps: max messages per request and
+    /// cooldowns (seconds) between accepted public requests,
+    /// globally and per user. Owner requests are exempt.
+    pub sum_public_max_n: u32,
+    pub sum_public_cooldown_secs: u64,
+    pub sum_public_user_cooldown_secs: u64,
 }
 
 impl Default for Config {
@@ -67,6 +79,11 @@ impl Default for Config {
             timezone: "Asia/Tokyo".to_string(),
             log_chat_id: None,
             proxy: None,
+            sum_public_chat_ids: Vec::new(),
+            sum_public_chat_titles: Vec::new(),
+            sum_public_max_n: 200,
+            sum_public_cooldown_secs: 300,
+            sum_public_user_cooldown_secs: 900,
         }
     }
 }
@@ -82,6 +99,8 @@ impl fmt::Debug for Config {
             .field("timezone", &self.timezone)
             .field("log_chat_id", &self.log_chat_id)
             .field("proxy", &self.proxy)
+            .field("sum_public_chat_ids", &self.sum_public_chat_ids)
+            .field("sum_public_chat_titles", &self.sum_public_chat_titles)
             .finish()
     }
 }
@@ -122,6 +141,11 @@ struct TomlConfig {
     timezone: Option<String>,
     log_chat_id: Option<i64>,
     proxy: Option<TomlProxy>,
+    sum_public_chat_ids: Option<Vec<i64>>,
+    sum_public_chat_titles: Option<Vec<String>>,
+    sum_public_max_n: Option<u32>,
+    sum_public_cooldown_secs: Option<u64>,
+    sum_public_user_cooldown_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +184,22 @@ impl Config {
                 username: non_empty(p.username),
                 password: non_empty(p.password),
             }),
+            sum_public_chat_ids: raw.sum_public_chat_ids.unwrap_or_default(),
+            sum_public_chat_titles: raw
+                .sum_public_chat_titles
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| !t.trim().is_empty())
+                .collect(),
+            sum_public_max_n: raw.sum_public_max_n.unwrap_or(d.sum_public_max_n).clamp(1, 1000),
+            sum_public_cooldown_secs: raw
+                .sum_public_cooldown_secs
+                .unwrap_or(d.sum_public_cooldown_secs)
+                .min(86_400),
+            sum_public_user_cooldown_secs: raw
+                .sum_public_user_cooldown_secs
+                .unwrap_or(d.sum_public_user_cooldown_secs)
+                .min(86_400),
         })
     }
 
@@ -213,6 +253,7 @@ impl Config {
             timezone: non_empty(as_str("timezone")).unwrap_or(d.timezone),
             log_chat_id,
             proxy,
+            ..Config::default()
         })
     }
 
@@ -238,7 +279,7 @@ impl Config {
         };
         format!(
             "prefix={:?} api_id={} api_hash={} language={} timezone={} \
-             log_chat_id={} proxy={}",
+             log_chat_id={} proxy={} sum_public_chats={}",
             self.prefix,
             self.api_id.map(|v| v.to_string()).unwrap_or_else(|| "<unset>".into()),
             if self.api_hash.is_some() { "<set>" } else { "<unset>" },
@@ -248,6 +289,7 @@ impl Config {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "<unset>".into()),
             proxy,
+            self.sum_public_chat_ids.len() + self.sum_public_chat_titles.len(),
         )
     }
 }
@@ -286,6 +328,20 @@ mod tests {
         assert_eq!(c.api_id, None);
         assert_eq!(c.api_hash, None);
         assert!(!c.has_credentials());
+    }
+
+    #[test]
+    fn toml_sum_public_chats() {
+        let c = Config::from_toml_str(
+            "sum_public_chat_ids = [-100123]\nsum_public_chat_titles = [\"Group\", \" \"]\nsum_public_max_n = 5000\n",
+        )
+        .unwrap();
+        assert_eq!(c.sum_public_chat_ids, vec![-100123]);
+        assert_eq!(c.sum_public_chat_titles, vec!["Group"]);
+        assert_eq!(c.sum_public_max_n, 1000);
+        assert_eq!(c.sum_public_cooldown_secs, 300);
+        let d = Config::default();
+        assert!(d.sum_public_chat_ids.is_empty() && d.sum_public_chat_titles.is_empty());
     }
 
     #[test]

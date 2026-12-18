@@ -2200,10 +2200,10 @@ mod wiring {
     // Plugins (9): dc ip sum x s dme nmsl service + autochangename
     // --------------------------------------------------------------
 
-    fn register_plugins(r: &mut CommandRegistry, _state: &Shared, _config: &Config) {
+    fn register_plugins(r: &mut CommandRegistry, _state: &Shared, config: &Config) {
         register_dc(r);
         register_ip(r);
-        register_sum(r);
+        register_sum(r, config);
         register_eatx(r);
         register_speednext(r);
         register_dme(r);
@@ -2489,27 +2489,117 @@ mod wiring {
         })
     }
 
-    fn register_sum(r: &mut CommandRegistry) {
+    fn register_sum(r: &mut CommandRegistry, config: &Config) {
+        // Public (allowlisted-group member) -sum guardrails.
+        let public_max_n = config.sum_public_max_n;
+        let public_cooldown = config.sum_public_cooldown_secs;
+        let public_user_cooldown = config.sum_public_user_cooldown_secs;
+        let public_limiter: Arc<Mutex<sum::PublicSumLimiter>> =
+            Arc::new(Mutex::new(sum::PublicSumLimiter::default()));
         r.register(
             meta("sum", "Summarize the last n messages (default 100, max 1000); usage -sum [n] [zh|en|ja], default zh", "[n] [zh|en|ja]", false, true),
             handler(move |inv, tp| {
                 let inv = inv.clone();
                 let tp = tp.clone();
+                let public_limiter = Arc::clone(&public_limiter);
                 Box::pin(async move {
-                    let Some(args) =
+                    // Public = allowlisted-group member admitted
+                    // by gate (not owner, not sudo). Their summary
+                    // is posted by the bot itself; owner/sudo keep
+                    // the inline-result flow posted as owner.
+                    let public = inv.public_sum;
+                    let backend = sum::SumBackend::default();
+                    let run_bot = {
+                        let backend = backend.clone();
+                        move |job: sum::BotJob| {
+                            let backend = backend.clone();
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    backend.run_bot_job(
+                                        &job,
+                                        std::time::Duration::from_secs(30),
+                                    )
+                                })
+                                .await
+                                .unwrap()
+                            }
+                        }
+                    };
+                    // Rate-limit before parsing so invalid args
+                    // cannot spam bot replies either.
+                    let _public_guard = if public {
+                        match sum::PublicSumGuard::acquire(
+                            &public_limiter,
+                            inv.sender_id,
+                            now_unix(),
+                            public_cooldown,
+                            public_user_cooldown,
+                        ) {
+                            Ok(guard) => Some(guard),
+                            Err(reason) => {
+                                eprintln!(
+                                    "musemaid: public -sum rejected chat {} msg {} sender {} reason {reason}",
+                                    inv.chat_id, inv.message_id, inv.sender_id
+                                );
+                                return Vec::new();
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(mut args) =
                         musemaid_plugins::sum_args::parse_sum_args(&inv.command.raw_args)
                     else {
+                        if public {
+                            let _ = run_bot(sum::BotJob::send_text(
+                                inv.chat_id,
+                                Some(inv.message_id as i64),
+                                sum::USAGE.replace(",sum", "-sum"),
+                            ))
+                            .await;
+                            return Vec::new();
+                        }
                         return edit(sum::USAGE.replace(",sum", "-sum"));
                     };
+                    if public {
+                        args.n = args.n.min(public_max_n);
+                    }
                     // Fail fast when the Muse sum backend is absent
                     // (standalone deploy): no inline-bot token in
                     // the sum IPC dir means nobody will answer.
-                    if !sum::SumBackend::default()
-                        .sum_dir
-                        .join("bot_token")
-                        .exists()
-                    {
+                    if !backend.sum_dir.join("bot_token").exists() {
+                        if public {
+                            let _ = run_bot(sum::BotJob::send_text(
+                                inv.chat_id,
+                                Some(inv.message_id as i64),
+                                sum::backend_unavailable_message(args.lang).to_string(),
+                            ))
+                            .await;
+                            return Vec::new();
+                        }
                         return edit(sum::backend_unavailable_message(args.lang));
+                    }
+                    // Public: bot posts an immediate waiting reply
+                    // before fetching history, so the requester
+                    // sees feedback right away instead of silence
+                    // until the summary lands. If that send fails,
+                    // log and continue: the summary delivery below
+                    // still gets its own attempt (never fall back
+                    // to posting as the owner).
+                    let mut waiting_id: Option<i64> = None;
+                    if public {
+                        match run_bot(sum::BotJob::send_text(
+                            inv.chat_id,
+                            Some(inv.message_id as i64),
+                            sum::public_waiting_message(args.lang).to_string(),
+                        ))
+                        .await
+                        {
+                            Ok(mid) => waiting_id = mid,
+                            Err(e) => backend.log(&format!(
+                                "public -sum bot waiting failed: {e}"
+                            )),
+                        }
                     }
                     let limit = sum::fetch_limit(args.n) as usize;
                     let mut iter =
@@ -2526,9 +2616,19 @@ mod wiring {
                         args.n as usize,
                     );
                     if transcript.lines.is_empty() {
+                        if public {
+                            if let Some(id) = waiting_id {
+                                let _ = run_bot(sum::BotJob::edit_text(
+                                    inv.chat_id,
+                                    id,
+                                    sum::no_messages_message(args.lang).to_string(),
+                                ))
+                                .await;
+                            }
+                            return Vec::new();
+                        }
                         return edit(sum::no_messages_message(args.lang));
                     }
-                    let backend = sum::SumBackend::default();
                     let req_id = backend.fresh_req_id();
                     let request = sum::SumRequest {
                         id: req_id.clone(),
@@ -2560,16 +2660,33 @@ mod wiring {
                     };
                     let deadline = match backend.submit(&request) {
                         Ok(deadline) => deadline,
-                        Err(e) => return edit(format!("sum: {e}")),
+                        Err(e) => {
+                            if public {
+                                if let Some(id) = waiting_id {
+                                    let _ = run_bot(sum::BotJob::edit_text(
+                                        inv.chat_id,
+                                        id,
+                                        format!("sum: {e}"),
+                                    ))
+                                    .await;
+                                }
+                                return Vec::new();
+                            }
+                            return edit(format!("sum: {e}"));
+                        }
                     };
-                    let _ = tp
-                        .edit_or_reply(
-                            &inv,
-                            &sum::waiting_message(args.lang, transcript.lines.len()),
-                            ParseMode::Markdown,
-                            true,
-                        )
-                        .await;
+                    if !public {
+                        // Owner/sudo: edit own command (owner) or
+                        // reply (sudo), as before.
+                        let _ = tp
+                            .edit_or_reply(
+                                &inv,
+                                &sum::waiting_message(args.lang, transcript.lines.len()),
+                                ParseMode::Markdown,
+                                true,
+                            )
+                            .await;
+                    }
                     let poll_backend = backend.clone();
                     let poll_id = req_id.clone();
                     let outcome = tokio::task::spawn_blocking(move || {
@@ -2580,78 +2697,44 @@ mod wiring {
                     let summary = match outcome {
                         sum::SumPollOutcome::Summary(summary) => summary,
                         sum::SumPollOutcome::Empty => {
+                            if public {
+                                if let Some(id) = waiting_id {
+                                    let _ = run_bot(sum::BotJob::edit_text(
+                                        inv.chat_id,
+                                        id,
+                                        sum::empty_result_message(args.lang).to_string(),
+                                    ))
+                                    .await;
+                                }
+                                return Vec::new();
+                            }
                             return edit(sum::empty_result_message(args.lang));
                         }
                         sum::SumPollOutcome::Timeout => {
+                            if public {
+                                if let Some(id) = waiting_id {
+                                    let _ = run_bot(sum::BotJob::edit_text(
+                                        inv.chat_id,
+                                        id,
+                                        sum::timeout_message(args.lang).to_string(),
+                                    ))
+                                    .await;
+                                }
+                                return Vec::new();
+                            }
                             return edit(sum::timeout_message(args.lang));
                         }
                     };
-                    let delivery = backend.prepare_delivery(&req_id, &summary);
-                    let mut delivered = false;
-                    for action in &delivery.actions {
-                        let result = match action {
-                            sum::SumTransportAction::InlineRich {
-                                bot_username,
-                                query,
-                                attempts,
-                                ..
-                            } => {
-                                let result = tp
-                                    .send_inline_result(
-                                        bot_username,
-                                        query,
-                                        inv.chat_peer,
-                                        *attempts,
-                                    )
-                                    .await;
-                                backend.finish_delivery(&delivery);
-                                result
-                            }
-                            sum::SumTransportAction::EditRich { html } => {
-                                tp.edit_rich_html(&inv, html).await
-                            }
-                            sum::SumTransportAction::SendRich { html, .. } => tp
-                                .send_rich_html(inv.chat_peer, html, None)
-                                .await
-                                .map(|_| ()),
-                            sum::SumTransportAction::EditMarkdown(text) => tp
-                                .edit_or_reply(
-                                    &inv,
-                                    text,
-                                    ParseMode::Markdown,
-                                    true,
-                                )
-                                .await
-                                .map(|_| ()),
-                        };
-                        match result {
-                            Ok(()) => {
-                                delivered = true;
-                                if matches!(
-                                    action,
-                                    sum::SumTransportAction::InlineRich {
-                                        delete_command_on_success: true,
-                                        ..
-                                    } | sum::SumTransportAction::SendRich {
-                                        delete_command_on_success: true,
-                                        ..
-                                    }
-                                ) && inv.is_self
-                                {
-                                    let _ = tp
-                                        .delete(inv.chat_peer, &[inv.message_id])
-                                        .await;
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                backend.log(&format!("delivery step failed: {e}"));
-                            }
-                        }
-                    }
-                    if !delivered {
-                        return edit(sum::empty_result_message(args.lang));
-                    }
+                    // Wait for the brief image BEFORE delivering
+                    // so it can ride inside the summary message
+                    // itself (rich tg://photo binding), instead
+                    // of a separate photo after it. The result
+                    // file is collected as soon as the summary
+                    // lands; the image is generated in parallel
+                    // and may still be in flight — the submit
+                    // deadline bounds this wait, and on timeout
+                    // the summary goes out alone.
+                    drop(_public_guard);
                     let image_backend = backend.clone();
                     let image_id = req_id.clone();
                     let image = tokio::task::spawn_blocking(move || {
@@ -2659,9 +2742,145 @@ mod wiring {
                     })
                     .await
                     .unwrap();
-                    if let Some(path) = image {
-                        let _ = tp.send_photo(inv.chat_peer, &path, "", None).await;
-                        backend.cleanup_brief_image(&path);
+                    let mut delivery = backend.prepare_delivery(&req_id, &summary);
+                    if image.is_some() {
+                        if let Some(html) = &mut delivery.rich_html {
+                            html.push_str(
+                                "<p><img src=\"tg://photo?id=brief\"/></p>",
+                            );
+                            // Inline handler reads the file.
+                            let _ = std::fs::write(
+                                backend.rich_html_path(&req_id),
+                                html.as_str(),
+                            );
+                        }
+                    }
+                    let mut delivered = false;
+                    if public {
+                        // Bot posts the summary itself (rich with
+                        // plain fallback inside the bot handler).
+                        let job = match (&delivery.rich_html, &image) {
+                            (Some(html), Some(path)) => {
+                                sum::BotJob::send_rich_with_photo(
+                                    inv.chat_id,
+                                    Some(inv.message_id as i64),
+                                    html.clone(),
+                                    summary.clone(),
+                                    path.to_string_lossy().to_string(),
+                                )
+                            }
+                            (Some(html), None) => sum::BotJob::send_rich(
+                                inv.chat_id,
+                                Some(inv.message_id as i64),
+                                html.clone(),
+                                summary.clone(),
+                            ),
+                            (None, _) => sum::BotJob::send_text(
+                                inv.chat_id,
+                                Some(inv.message_id as i64),
+                                summary.clone(),
+                            ),
+                        };
+                        match run_bot(job).await {
+                            Ok(_) => delivered = true,
+                            Err(e) => {
+                                backend.log(&format!("public -sum bot delivery failed: {e}"))
+                            }
+                        }
+                        backend.finish_delivery(&delivery);
+                    } else {
+                        for action in &delivery.actions {
+                            let result = match action {
+                                sum::SumTransportAction::InlineRich {
+                                    bot_username,
+                                    query,
+                                    attempts,
+                                    ..
+                                } => {
+                                    let result = tp
+                                        .send_inline_result(
+                                            bot_username,
+                                            query,
+                                            inv.chat_peer,
+                                            *attempts,
+                                        )
+                                        .await;
+                                    backend.finish_delivery(&delivery);
+                                    result
+                                }
+                                sum::SumTransportAction::EditRich { html } => {
+                                    tp.edit_rich_html(&inv, html).await
+                                }
+                                sum::SumTransportAction::SendRich { html, .. } => tp
+                                    .send_rich_html(inv.chat_peer, html, None)
+                                    .await
+                                    .map(|_| ()),
+                                sum::SumTransportAction::EditMarkdown(text) => tp
+                                    .edit_or_reply(
+                                        &inv,
+                                        text,
+                                        ParseMode::Markdown,
+                                        true,
+                                    )
+                                    .await
+                                    .map(|_| ()),
+                            };
+                            match result {
+                                Ok(()) => {
+                                    delivered = true;
+                                    if matches!(
+                                        action,
+                                        sum::SumTransportAction::InlineRich {
+                                            delete_command_on_success: true,
+                                            ..
+                                        } | sum::SumTransportAction::SendRich {
+                                            delete_command_on_success: true,
+                                            ..
+                                        }
+                                    ) && inv.is_self
+                                    {
+                                        let _ = tp
+                                            .delete(inv.chat_peer, &[inv.message_id])
+                                            .await;
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    backend.log(&format!("delivery step failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    if !delivered {
+                        if public {
+                            if let Some(id) = waiting_id {
+                                let _ = run_bot(sum::BotJob::edit_text(
+                                    inv.chat_id,
+                                    id,
+                                    sum::empty_result_message(args.lang).to_string(),
+                                ))
+                                .await;
+                            }
+                            return Vec::new();
+                        }
+                        return edit(sum::empty_result_message(args.lang));
+                    }
+                    if public {
+                        if let Some(id) = waiting_id {
+                            let _ = run_bot(sum::BotJob::delete(inv.chat_id, id)).await;
+                        }
+                    }
+                    // Image already rode inside the summary
+                    // message; just clean up the file. (Rich
+                    // conversion failure falls back to markdown
+                    // without the image — logged, not separate.)
+                    if let Some(path) = &image {
+                        if delivery.rich_html.is_none() {
+                            backend.log(
+                                "brief image dropped: rich conversion failed",
+                            );
+                        }
+                        backend.cleanup_brief_image(path);
                     }
                     Vec::new()
                 })
