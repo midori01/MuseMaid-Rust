@@ -6,7 +6,9 @@
 set -uo pipefail
 REPO="$HOME/workspace/musemaid-rust"
 DEPLOY="$HOME/musemaid-deploy"
-mkdir -p "$DEPLOY/data/sum" "$DEPLOY/bin"
+# ~/musemaid: unit ReadWritePaths target (eat/speedtest data);
+# must exist before the hardened unit starts.
+mkdir -p "$DEPLOY/data/sum" "$DEPLOY/bin" "$HOME/musemaid/plugins/eat"
 exec 9>"$DEPLOY/.ensure.lock"
 flock -n 9 || { echo "OK ensure already running"; exit 0; }
 

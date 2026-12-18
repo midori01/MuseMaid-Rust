@@ -20,5 +20,41 @@ Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
 Environment=NO_PROXY=localhost,127.0.0.1
 Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
 
+# --- Hardening ------------------------------------------------------
+# Runs as root for the same reason as musemaid.service (no
+# unprivileged user on the Muse VM; token/outbox root-owned).
+# This handler only reads its script + bot_token and writes
+# acks/claims inside data/sum, so that is its only writable path;
+# /tmp via PrivateTmp. Stdlib-only, no child processes.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/hatch/musemaid-deploy/data/sum
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=128
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+# Denylist kept identical to musemaid.service for one policy to
+# audit; block only groups this handler should never touch.
+# EPERM instead of kill so probing degrades instead of dying.
+SystemCallFilter=~@mount @swap @reboot @module @raw-io @debug @obsolete @cpu-emulation @resources @clock
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=default.target

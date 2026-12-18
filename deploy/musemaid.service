@@ -28,5 +28,52 @@ Environment=HTTP_PROXY=http://hatch-egress-proxy:3128
 Environment=NO_PROXY=localhost,127.0.0.1
 Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
 
+# --- Hardening ------------------------------------------------------
+# Runs as root: the Muse VM has no unprivileged user and the deploy
+# tree/session are root-owned, so User=/DynamicUser=/PrivateUsers=
+# would break file ownership. Contain root instead: whole FS
+# read-only except the paths the daemon actually writes --
+# deploy dir (data/session/config, bin/ for -update self-replace)
+# and ~/musemaid (eat images, speedtest.json); /tmp via PrivateTmp
+# (update staging, backup/eatx/speed payloads). Reads elsewhere in
+# $HOME still work. Trade-off: owner -sh inherits this sandbox, so
+# -sh cannot write outside those paths, use sudo/setuid binaries,
+# namespaces, real devices, strace/ptrace, or JIT runtimes
+# (MemoryDenyWriteExecute). Relax a line here if that ever bites;
+# ensure.sh syncs this file to /etc on its next run.
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/hatch/musemaid-deploy -/home/hatch/musemaid
+# AF_NETLINK: fastfetch netio; AF_UNIX: systemctl status via -service.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+TasksMax=1024
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+# Denylist, not @system-service: the daemon spawns sh/curl/python3/
+# fastfetch/tar children (owner -sh included), whose syscall needs
+# are open-ended. Block only groups no command here should touch;
+# EPERM instead of kill so probing tools degrade instead of dying.
+# @privileged stays allowed (chown etc. via -sh); empty capability
+# bounding set + NoNewPrivileges bound what root can do with it.
+SystemCallFilter=~@mount @swap @reboot @module @raw-io @debug @obsolete @cpu-emulation @resources @clock
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=default.target

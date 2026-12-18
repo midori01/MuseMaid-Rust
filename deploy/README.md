@@ -89,6 +89,23 @@ cd ~/musemaid-deploy
    Output `OK` / `REPAIRED` / `STOPPED` / `FAIL ...`; repairs wake
    the main chat.
 
+## systemd hardening
+
+Both units run as root (the Muse VM has no unprivileged user and
+the deploy tree/session are root-owned), so they contain root
+instead: `ProtectSystem=strict` + `ProtectHome=read-only` with
+`ReadWritePaths` limited to what each service writes (daemon:
+deploy dir + `~/musemaid`; sum-inline: `data/sum` only),
+`PrivateTmp`, empty capability bounding set, `NoNewPrivileges`,
+kernel/clock/hostname/cgroup protections, restricted address
+families and a syscall denylist. `systemd-analyze security`
+exposure: 2.0 OK (was 9.6 UNSAFE). Trade-off: owner `-sh`
+inherits the daemon sandbox -- no writes outside the paths
+above, no sudo/setuid, namespaces, real devices, ptrace, or JIT
+runtimes. Rationale and the escape hatch are commented in each
+unit; `ensure.sh` syncs unit changes to /etc on its next run
+(sum-inline restarts on change, musemaid applies on next restart).
+
 ## -sum (Muse-native)
 
 `-sum` works directly in this Muse deployment (hook +
