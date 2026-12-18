@@ -3012,14 +3012,54 @@ mod wiring {
                             }
                             eatx::EatTarget::Known => {
                                 if let Some(reply) = &inv.reply {
-                                    match reply.sender_peer {
+                                    // sender_peer is None when the
+                                    // session cache has no access
+                                    // hash; fall back to the bare
+                                    // sender id / username.
+                                    let mut peer = match reply.sender_peer {
                                         Some(peer_ref) => tp
                                             .client()
                                             .resolve_peer(peer_ref)
                                             .await
                                             .ok(),
                                         None => None,
+                                    };
+                                    if peer.is_none() {
+                                        if let Some(id) = reply.sender_id {
+                                            if let Some(peer_id) =
+                                                PeerId::user(id)
+                                            {
+                                                peer = tp
+                                                    .client()
+                                                    .resolve_peer(
+                                                        peer_id
+                                                            .to_ambient_ref(),
+                                                    )
+                                                    .await
+                                                    .ok();
+                                            }
+                                        }
                                     }
+                                    if peer.is_none() {
+                                        if let Some(username) =
+                                            &reply.sender_username
+                                        {
+                                            peer = tp
+                                                .client()
+                                                .resolve_username(username)
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                        }
+                                    }
+                                    if peer.is_none() {
+                                        eprintln!(
+                                            "musemaid: eatx reply target unresolved sender_id={:?} username={:?}",
+                                            reply.sender_id,
+                                            reply.sender_username
+                                        );
+                                    }
+                                    peer
                                 } else if let Some(peer_ref) = inv.sender_peer {
                                     tp.client().resolve_peer(peer_ref).await.ok()
                                 } else {
@@ -3112,15 +3152,59 @@ mod wiring {
         peer: &Peer,
         tag: &str,
     ) -> Option<PathBuf> {
-        let peer_ref = peer.to_ref().await.ok().flatten()?;
-        let mut photos = tp.client().iter_profile_photos(peer_ref);
-        let photo = photos.next().await.ok().flatten()?;
         let path = std::env::temp_dir().join(format!(
             "musemaid-eatx-{tag}-{}.jpg",
             peer.id().bare_id().unwrap_or_default()
         ));
-        tp.client().download_media(&photo, &path).await.ok()?;
-        Some(path)
+        // Direct current-avatar download first, like Python's
+        // download_media(user.photo.big_file_id): getUserPhotos
+        // (iter_profile_photos) returns empty for users whose
+        // profile-photo list is privacy-restricted, even when
+        // their current avatar is visible in the group.
+        match peer.photo(true).await {
+            Ok(Some(photo)) => {
+                match tp.client().download_media(&photo, &path).await {
+                    Ok(_) => return Some(path),
+                    Err(e) => eprintln!(
+                        "musemaid: eatx {tag} direct avatar download failed: {e}"
+                    ),
+                }
+            }
+            Ok(None) => eprintln!(
+                "musemaid: eatx {tag} peer has no current photo object"
+            ),
+            Err(e) => eprintln!(
+                "musemaid: eatx {tag} peer photo lookup failed: {e}"
+            ),
+        }
+        let peer_ref = match peer.to_ref().await {
+            Ok(Some(peer_ref)) => peer_ref,
+            other => {
+                eprintln!(
+                    "musemaid: eatx {tag} peer_ref unavailable: {other:?}"
+                );
+                return None;
+            }
+        };
+        let mut photos = tp.client().iter_profile_photos(peer_ref);
+        let photo = match photos.next().await {
+            Ok(Some(photo)) => photo,
+            other => {
+                eprintln!(
+                    "musemaid: eatx {tag} profile photos empty/failed: {other:?}"
+                );
+                return None;
+            }
+        };
+        match tp.client().download_media(&photo, &path).await {
+            Ok(_) => Some(path),
+            Err(e) => {
+                eprintln!(
+                    "musemaid: eatx {tag} profile photo download failed: {e}"
+                );
+                None
+            }
+        }
     }
 
     fn register_speednext(r: &mut CommandRegistry) {
