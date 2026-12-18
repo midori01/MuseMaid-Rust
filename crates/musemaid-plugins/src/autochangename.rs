@@ -421,11 +421,21 @@ pub fn plan_round(
     }
 }
 
-/// Seconds from a Telegram FloodWait error string
-/// (`FLOOD_WAIT_123`, `FloodWait: 123`, ...), if present.
+/// Seconds from a Telegram FloodWait error string, if present.
+/// Covers the raw TL name (`FLOOD_WAIT_123`), Pyrogram-style text
+/// (`FloodWait: 123`), and grammers' `RpcError` display
+/// (`rpc error 420: FLOOD_WAIT (value: 123)`) — the last is what
+/// the transport actually hands us for waits too long for the
+/// sender-pool retry policy to sleep through, and it previously
+/// matched no marker, so the long-flood backoff never engaged.
 pub fn flood_wait_secs(error: &str) -> Option<u64> {
     let lower = error.to_ascii_lowercase();
-    for marker in ["flood_wait_", "floodwait", "flood wait"] {
+    for marker in [
+        "flood_premium_wait",
+        "flood_wait",
+        "floodwait",
+        "flood wait",
+    ] {
         if let Some(pos) = lower.find(marker) {
             let rest = &lower[pos + marker.len()..];
             let digits: String = rest
@@ -676,7 +686,23 @@ mod tests {
     fn flood_wait_parsing() {
         assert_eq!(flood_wait_secs("FLOOD_WAIT_123"), Some(123));
         assert_eq!(flood_wait_secs("FloodWait: 45 seconds"), Some(45));
+        // grammers RpcError display (what the transport returns).
+        assert_eq!(
+            flood_wait_secs("rpc error 420: FLOOD_WAIT (value: 3600)"),
+            Some(3600)
+        );
+        assert_eq!(
+            flood_wait_secs(
+                "rpc error 420: FLOOD_PREMIUM_WAIT caused by \
+                 account.UpdateProfile (value: 7200)"
+            ),
+            Some(7200)
+        );
         assert_eq!(flood_wait_secs("some other error"), None);
+        assert_eq!(
+            flood_wait_secs("rpc error 420: PEER_FLOOD"),
+            None
+        );
     }
 
     #[test]

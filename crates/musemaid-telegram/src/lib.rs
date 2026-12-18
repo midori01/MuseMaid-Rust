@@ -12,6 +12,7 @@ use musemaid_core::{Config, ProxyKind};
 use std::fmt;
 use std::path::PathBuf;
 
+pub mod flood_wait;
 pub mod login;
 pub mod proxy_bridge;
 #[cfg(feature = "grammers")]

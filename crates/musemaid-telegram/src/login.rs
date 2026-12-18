@@ -763,6 +763,11 @@ mod runner {
             system_version: std::env::consts::OS.to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             proxy_url,
+            // Same FloodWait retry policy as the daemon runtime
+            // (see flood_wait module); login calls such as
+            // request_login_code flood too, and a bounded,
+            // logged wait beats failing the interactive flow.
+            retry_policy: crate::flood_wait::boxed_policy(),
             ..Default::default()
         };
         let pool = SenderPool::with_configuration(Arc::clone(&session), options.api_id, params);

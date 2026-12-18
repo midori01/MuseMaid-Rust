@@ -170,6 +170,21 @@ override: passing it forces the job on even when
 overrides `enabled`; `base_name` / `timezone` / `template` /
 `pause_on_manual` from the config still apply.
 
+## FloodWait handling
+
+Telegram rate-limits calls with RPC error 420
+(`FLOOD_WAIT_<secs>`, `FLOOD_PREMIUM_WAIT_<secs>`,
+`SLOWMODE_WAIT_<secs>`). A custom retry policy on the grammers
+sender pool (`crates/musemaid-telegram/src/flood_wait.rs`) sleeps
+through the stated wait (plus 1s) and re-issues the call, so
+every invoke path — command actions, handlers, background jobs,
+login — is covered uniformly. Bounds per request: at most 5
+retries, a single wait of at most 300s, and at most 600s slept in
+total; every retry and give-up is logged to stderr. Waits beyond
+the caps propagate to the caller (e.g. `autochangename` backs off
+on its own schedule for hour-long profile floods). `PEER_FLOOD`
+is a spam restriction rather than a timer and is never retried.
+
 ## Acknowledgments
 
 Originally inspired by, and plugin behavior ported from, the Python

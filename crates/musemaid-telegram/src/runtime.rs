@@ -1705,6 +1705,11 @@ async fn run(
         // 10000 absorbs minutes of burst; each queued update is
         // small and the loop drains continuously.
         updates_channel_capacity: NonZeroUsize::new(10_000).unwrap(),
+        // FloodWait/slow-mode retry (see flood_wait module):
+        // replaces grammers' silent one-retry/60s default so
+        // bulk commands ride out repeated floods, bounded by
+        // per-wait/total caps, with every retry logged.
+        retry_policy: crate::flood_wait::boxed_policy(),
         ..Default::default()
     };
     let pool = SenderPool::with_configuration(Arc::clone(&session), api_id as i32, params);
