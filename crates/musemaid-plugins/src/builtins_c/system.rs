@@ -26,6 +26,10 @@
 //!   capability; paste upload needs HTTP.
 
 use super::{arg_error, not_wired};
+use musemaid_core::markdown::{
+    escape as md_escape, escape_code as md_escape_code,
+    escape_url as md_escape_url,
+};
 use musemaid_core::plugin::{CommandContext, PluginOutcome};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -95,12 +99,22 @@ pub fn combine_output(stdout: &str, stderr: &str, pass_error: bool) -> String {
 
 /// First edit: `` `user`@host ~\n> `$` command ``.
 pub fn sh_prompt(user: &str, hostname: &str, command: &str) -> String {
-    format!("`{user}`@{hostname} ~\n> `$` {command}")
+    format!(
+        "`{}`@{} ~\n> `$` {}",
+        md_escape_code(user),
+        md_escape(hostname),
+        md_escape(command)
+    )
 }
 
 /// Final edit header: same but with `#`.
 pub fn sh_result_header(user: &str, hostname: &str, command: &str) -> String {
-    format!("`{user}`@{hostname} ~\n> `#` {command}")
+    format!(
+        "`{}`@{} ~\n> `#` {}",
+        md_escape_code(user),
+        md_escape(hostname),
+        md_escape(command)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,8 +191,8 @@ pub fn format_sh_result(
 ) -> Option<String> {
     let header = sh_result_header(user, hostname, command);
     match paste_url {
-        Some(url) => Some(format!("{header}\n\n[Result too long, view here]({url}/bash)")),
-        None => Some(format!("{header}\n\n```\n{}\n```", strip_ansi_and_progress(result).replace("```", "` ` `"))),
+        Some(url) => Some(format!("{header}\n\n[Result too long, view here]({}/bash)", md_escape_url(url))),
+        None => Some(format!("{header}\n\n```\n{}\n```", md_escape_code(&strip_ansi_and_progress(result)))),
     }
 }
 
@@ -484,6 +498,16 @@ mod tests {
         assert_eq!(
             format_sh_result("u", "h", "ls", "file", None).unwrap(),
             "`u`@h ~\n> `#` ls\n\n```\nfile\n```"
+        );
+        // Command echo and output cannot break out of the
+        // header / fenced block.
+        assert_eq!(
+            sh_prompt("u`x", "h", "echo **hi** --help"),
+            "`u\\`x`@h ~\n> `$` echo \\*\\*hi\\*\\* -\\-help"
+        );
+        assert_eq!(
+            format_sh_result("u", "h", "ls", "a```b", None).unwrap(),
+            "`u`@h ~\n> `#` ls\n\n```\na\\`\\`\\`b\n```"
         );
         assert_eq!(
             format_sh_result("u", "h", "ls", "long", Some("https://fars.ee/abc")).unwrap(),

@@ -34,6 +34,9 @@
 //!   so regex metacharacters in queries behave differently.
 
 use super::{arg_error, not_wired};
+use musemaid_core::markdown::{
+    escape as md_escape, escape_code as md_escape_code, escape_html,
+};
 use musemaid_core::plugin::{CommandContext, PluginOutcome};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -126,7 +129,7 @@ pub struct PluginRemote {
 impl PluginRemote {
     /// Python `text` property used by `-apt_source`.
     pub fn text(&self) -> String {
-        format!("{} {}", if self.status { "✅" } else { "❌" }, self.url)
+        format!("{} {}", if self.status { "✅" } else { "❌" }, md_escape(&self.url))
     }
 }
 
@@ -383,7 +386,11 @@ pub fn format_status(
         if names.is_empty() {
             format!("`{empty}`")
         } else {
-            names.join(", ")
+            names
+                .iter()
+                .map(|n| md_escape(n))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     };
     if en {
@@ -465,9 +472,9 @@ pub fn format_search_results(en: bool, results: &[&RemotePlugin]) -> String {
         .map(|p| {
             format!(
                 "`{}` / `{}`\n  {}",
-                p.name,
+                md_escape_code(&p.name),
                 p.version.map(format_version).unwrap_or_default(),
-                p.des_short
+                md_escape(&p.des_short)
             )
         })
         .collect();
@@ -488,24 +495,24 @@ pub fn format_show(en: bool, p: &RemotePlugin) -> String {
     if en {
         format!(
             "name:`{}`\nversion:`Ver  {}`\ncategory:`{}`\nauthor:`{}`\nsize:`{}`\nsupport:{}\ndescription:{}",
-            p.name,
+            md_escape_code(&p.name),
             p.version.map(format_version).unwrap_or_default(),
-            p.section,
-            p.maintainer,
-            p.size,
+            md_escape_code(&p.section),
+            md_escape_code(&p.maintainer),
+            md_escape_code(&p.size),
             if p.supported { "maintained" } else { "abandoned" },
-            p.des_short,
+            md_escape(&p.des_short),
         )
     } else {
         format!(
             "插件名:`{}`\n插件版本:`Ver  {}`\n插件分类:`{}`\n插件作者:`{}`\n插件大小:`{}`\n插件支持周期:{}\n插件说明:{}",
-            p.name,
+            md_escape_code(&p.name),
             p.version.map(format_version).unwrap_or_default(),
-            p.section,
-            p.maintainer,
-            p.size,
+            md_escape_code(&p.section),
+            md_escape_code(&p.maintainer),
+            md_escape_code(&p.size),
             if p.supported { "仍在周期中" } else { "已弃疗" },
-            p.des_short,
+            md_escape(&p.des_short),
         )
     }
 }
@@ -546,7 +553,7 @@ pub fn format_list_page(
         } else {
             "⚪️"
         };
-        text.push_str(&format!("{icon} `{}`\n  `·` {}\n", p.name, p.des_short));
+        text.push_str(&format!("{icon} `{}`\n  `·` {}\n", md_escape_code(&p.name), md_escape(&p.des_short)));
     }
     // apt_plugin_list_des has no en.yml entry (Python falls back
     // to zh); the en footer is translated here.
@@ -614,21 +621,21 @@ pub fn format_install_result(
         text.push_str(&format!(
             "{} : {}\n",
             if en { "successful installation" } else { "安装成功" },
-            success.join(", ")
+            success.iter().map(|n| escape_html(n)).collect::<Vec<_>>().join(", ")
         ));
     }
     if !failed.is_empty() {
         text.push_str(&format!(
             "{} {}\n",
             if en { "not founded" } else { "没有找到" },
-            failed.join(", ")
+            failed.iter().map(|n| escape_html(n)).collect::<Vec<_>>().join(", ")
         ));
     }
     if !no_need.is_empty() {
         text.push_str(&format!(
             "{} {}\n",
             if en { "no need to update" } else { "无需更新" },
-            no_need.join(", ")
+            no_need.iter().map(|n| escape_html(n)).collect::<Vec<_>>().join(", ")
         ));
     }
     text

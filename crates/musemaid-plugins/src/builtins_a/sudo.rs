@@ -11,6 +11,7 @@
 //! them) — that gate lives in dispatch, not here.
 
 use super::{Action, Lang};
+use musemaid_core::markdown::{escape as md_escape, escape_code as md_escape_code};
 use std::fmt;
 
 pub const COMMAND: &str = "sudo";
@@ -444,12 +445,12 @@ pub fn handle(
                     lang.get("sudo_group_list")
                 )));
             }
-            let mut text = format!("**{} {}**\n\n", group, lang.get("sudo_group_list"));
+            let mut text = format!("**{} {}**\n\n", md_escape(group), lang.get("sudo_group_list"));
             for i in &data {
                 text += &format!(
                     "  • `{}{}`\n",
                     if i.act == "ejection" { "-" } else { "" },
-                    i.object
+                    md_escape_code(&i.object)
                 );
             }
             Ok(edit(text))
@@ -549,17 +550,17 @@ fn list_text(
                     store.set_sudo_list(sudo.clone());
                     continue;
                 }
-                text += &format!("• {} - {}\n", peer.display, roles);
+                text += &format!("• {} - {}\n", peer.display, md_escape(&roles));
                 for j in perms.permissions_for_user(&i.to_string()) {
                     text += &format!(
                         "    • {}{}\n",
                         if j.act == "ejection" { "-" } else { "" },
-                        j.object
+                        md_escape(&j.object)
                     );
                 }
             }
             Err(()) => {
-                text += &format!("• `{i}` - {roles}\n");
+                text += &format!("• `{i}` - {}\n", md_escape(&roles));
             }
         }
     }

@@ -18,6 +18,10 @@ pub fn parameters_text(en: bool) -> &'static str {
     if en { "[ip/domain]" } else { PARAMETERS }
 }
 
+use musemaid_core::markdown::{
+    escape as md_escape, escape_code as md_escape_code,
+    escape_url as md_escape_url,
+};
 use serde::Deserialize;
 
 /// Subset of ip-api.com `/json/{target}` with the fields the Python
@@ -62,21 +66,21 @@ pub fn format_ip_info(target: &str, r: &IpApiResponse, en: bool) -> Option<Strin
         return None;
     }
     let mut lines = vec![if en {
-        format!("Target: `{target}`")
+        format!("Target: `{}`", md_escape_code(target))
     } else {
-        format!("查询目标： `{target}`")
+        format!("查询目标： `{}`", md_escape_code(target))
     }];
     if r.query != target {
         lines.push(if en {
-            format!("Resolved address: `{}`", r.query)
+            format!("Resolved address: `{}`", md_escape_code(&r.query))
         } else {
-            format!("解析地址： `{}`", r.query)
+            format!("解析地址： `{}`", md_escape_code(&r.query))
         });
     }
     lines.push(if en {
-        format!("Region: `{} - {} - {}`", r.country, r.region_name, r.city)
+        format!("Region: `{} - {} - {}`", md_escape_code(&r.country), md_escape_code(&r.region_name), md_escape_code(&r.city))
     } else {
-        format!("地区： `{} - {} - {}`", r.country, r.region_name, r.city)
+        format!("地区： `{} - {} - {}`", md_escape_code(&r.country), md_escape_code(&r.region_name), md_escape_code(&r.city))
     });
     lines.push(if en {
         format!("Coordinates: `{},{}`", fmt_num(r.lat), fmt_num(r.lon))
@@ -84,15 +88,15 @@ pub fn format_ip_info(target: &str, r: &IpApiResponse, en: bool) -> Option<Strin
         format!("经纬度： `{},{}`", fmt_num(r.lat), fmt_num(r.lon))
     });
     lines.push(if en {
-        format!("ISP: `{}`", r.isp)
+        format!("ISP: `{}`", md_escape_code(&r.isp))
     } else {
-        format!("ISP： `{}`", r.isp)
+        format!("ISP： `{}`", md_escape_code(&r.isp))
     });
     if !r.org.is_empty() {
         lines.push(if en {
-            format!("Organization: `{}`", r.org)
+            format!("Organization: `{}`", md_escape_code(&r.org))
         } else {
-            format!("组织： `{}`", r.org)
+            format!("组织： `{}`", md_escape_code(&r.org))
         });
     }
     // Python: `contextlib.suppress(Exception)` around
@@ -100,7 +104,7 @@ pub fn format_ip_info(target: &str, r: &IpApiResponse, en: bool) -> Option<Strin
     // any non-empty `as` yields a line; empty/whitespace raises
     // IndexError and is suppressed.
     if let Some(asn) = r.as_.split_whitespace().next() {
-        lines.push(format!("[{}](https://bgp.he.net/{})", r.as_, asn));
+        lines.push(format!("[{}](https://bgp.he.net/{})", md_escape(&r.as_), md_escape_url(asn)));
     }
     if r.mobile {
         lines.push(

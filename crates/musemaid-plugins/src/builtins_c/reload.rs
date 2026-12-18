@@ -29,6 +29,7 @@
 //!    before `-apt install` can ever execute what it downloads.
 
 use super::not_wired;
+use musemaid_core::markdown::escape as md_escape;
 use musemaid_core::plugin::{CommandContext, PluginOutcome};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -178,14 +179,14 @@ pub fn apply_reload_results(
         if en {
             format!(
                 "module {} loading error: {}",
-                result.name,
-                result.error.as_deref().unwrap_or("")
+                md_escape(&result.name),
+                md_escape(result.error.as_deref().unwrap_or(""))
             )
         } else {
             format!(
                 "模块 {} 错误: {}",
-                result.name,
-                result.error.as_deref().unwrap_or("")
+                md_escape(&result.name),
+                md_escape(result.error.as_deref().unwrap_or(""))
             )
         }
     };

@@ -2761,6 +2761,99 @@ fn strip_controls(s: &str) -> String {
         .collect()
 }
 
+/// Characters a `\` can escape in plain markdown text. Must stay
+/// in sync with `musemaid_core::markdown::escape`.
+const MD_ESCAPABLE: &[char] = &['\\', '`', '*', '_', '-', '|', '[', ']', '(', ')'];
+
+/// Resolve `\`-escapes of [`MD_ESCAPABLE`] characters; a backslash
+/// before anything else stays literal (paths, `\n`, regexes).
+fn unescape_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if MD_ESCAPABLE.contains(&next) {
+                    out.push(next);
+                    chars.next();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Resolve `` \` `` inside code/pre content (the only escape
+/// `musemaid_core::markdown::escape_code` produces); every other
+/// backslash stays literal so shell output round-trips.
+fn unescape_code(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'`') {
+            out.push('`');
+            chars.next();
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Byte index of the next unescaped `` ` `` at or after `from`
+/// (`` \` `` is content, not a delimiter), if any.
+fn find_code_close(text: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < text.len() {
+        if text[i..].starts_with("\\`") {
+            i += 2;
+        } else if text[i..].starts_with('`') {
+            return Some(i);
+        } else {
+            i += text[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    None
+}
+
+/// Byte index of the next unescaped ``` fence at or after `from`.
+fn find_pre_close(text: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < text.len() {
+        if text[i..].starts_with("\\`") {
+            i += 2;
+        } else if text[i..].starts_with("```") {
+            return Some(i);
+        } else {
+            i += text[i..].chars().next().unwrap().len_utf8();
+        }
+    }
+    None
+}
+
+/// Find a closing emphasis marker whose content is non-empty and
+/// does not end in whitespace (flanking rule). Without it, plain
+/// text like `--help --version`, `a || b || c` or `2 ** 3 ** 4`
+/// would be eaten as strike/spoiler/bold. Returns the byte index
+/// of the closing marker within `rest` (which starts just after
+/// the opening marker).
+fn find_emphasis_close(rest: &str, marker: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(rel) = rest[from..].find(marker) {
+        let end = from + rel;
+        let inner = &rest[..end];
+        if !inner.is_empty()
+            && !inner.chars().last().unwrap().is_whitespace()
+        {
+            return Some(end);
+        }
+        from = end + marker.len();
+    }
+    None
+}
+
 fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     let mut out = String::new();
     let mut entities = Vec::new();
@@ -2770,10 +2863,20 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
+        // \-escape: literal marker character, never formatting.
+        if rest.starts_with('\\') {
+            if let Some(next) = rest[1..].chars().next() {
+                if MD_ESCAPABLE.contains(&next) {
+                    out.push(next);
+                    i += 1 + next.len_utf8();
+                    continue;
+                }
+            }
+        }
         // ```pre``` (optional language line)
         if rest.starts_with("```") {
-            if let Some(end) = rest[3..].find("```") {
-                let inner = &rest[3..3 + end];
+            if let Some(close) = find_pre_close(rest, 3) {
+                let inner = &rest[3..close];
                 let (lang, body) = match inner.split_once('\n') {
                     Some((first, body))
                         if !first.contains(' ') && first.len() <= 20 =>
@@ -2788,24 +2891,31 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
                 // silently drops it (-sh rendered plain). Trim
                 // the body's trailing newlines so offset+length
                 // stays inside the stored text.
-                let body = strip_controls(body);
+                let body = unescape_code(&strip_controls(body));
                 let body = body.trim_end_matches('\n').to_string();
                 let offset = utf16_len(&out);
                 let length = utf16_len(&body);
                 out += &body;
-                entities.push(tl::enums::MessageEntity::Pre(
-                    tl::types::MessageEntityPre { offset, length, language: lang },
-                ));
-                i += 3 + end + 3;
+                if length > 0 {
+                    entities.push(tl::enums::MessageEntity::Pre(
+                        tl::types::MessageEntityPre { offset, length, language: lang },
+                    ));
+                }
+                i += close + 3;
                 continue;
             }
         }
-        // [text](url)
+        // [text](url); label and url may contain \-escapes
+        // (musemaid_core::markdown::escape / escape_url), which
+        // must not terminate either part early.
         if rest.starts_with('[') {
-            if let Some(close) = rest.find("](") {
-                if let Some(end) = rest[close + 2..].find(')') {
-                    let label = strip_controls(&rest[1..close]);
-                    let url = &rest[close + 2..close + 2 + end];
+            if let Some((label_raw, url_raw, consumed)) = scan_link(rest) {
+                let label = strip_controls(&unescape_markdown(label_raw));
+                let url = unescape_markdown(url_raw);
+                if !label.is_empty()
+                    && !url.is_empty()
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
                     let offset = utf16_len(&out);
                     let length = utf16_len(&label);
                     out += &label;
@@ -2813,12 +2923,38 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
                         tl::types::MessageEntityTextUrl {
                             offset,
                             length,
-                            url: url.to_string(),
+                            url,
                         },
                     ));
-                    i += close + 2 + end + 1;
+                    i += consumed;
                     continue;
                 }
+            }
+        }
+        // ***bold-italic*** (dc's ***Note*** line)
+        if rest.starts_with("***")
+            && rest[3..].chars().next().is_some_and(|c| !c.is_whitespace())
+        {
+            if let Some(end) = find_emphasis_close(&rest[3..], "***") {
+                let inner = &rest[3..3 + end];
+                let (plain, mut inner_entities) = parse_markdown(inner);
+                let offset = utf16_len(&out);
+                for entity in &mut inner_entities {
+                    shift_entity(entity, offset);
+                }
+                entities.extend(inner_entities);
+                out += &plain;
+                let length = utf16_len(&plain);
+                if length > 0 {
+                    entities.push(tl::enums::MessageEntity::Bold(
+                        tl::types::MessageEntityBold { offset, length },
+                    ));
+                    entities.push(tl::enums::MessageEntity::Italic(
+                        tl::types::MessageEntityItalic { offset, length },
+                    ));
+                }
+                i += 3 + end + 3;
+                continue;
             }
         }
         // **bold** __italic__ --strike-- ||spoiler||
@@ -2826,19 +2962,24 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
         for (marker, kind) in
             [("**", 0u8), ("__", 1), ("--", 2), ("||", 3)]
         {
-            if rest.starts_with(marker) {
-                if let Some(end) = rest[2..].find(marker) {
-                    if end > 0 {
-                        let inner = &rest[2..2 + end];
-                        let (plain, mut inner_entities) =
-                            parse_markdown(inner);
-                        let offset = utf16_len(&out);
-                        for entity in &mut inner_entities {
-                            shift_entity(entity, offset);
-                        }
-                        entities.extend(inner_entities);
-                        out += &plain;
-                        let length = utf16_len(&plain);
+            if rest.starts_with(marker)
+                && rest[2..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace())
+            {
+                if let Some(end) = find_emphasis_close(&rest[2..], marker) {
+                    let inner = &rest[2..2 + end];
+                    let (plain, mut inner_entities) =
+                        parse_markdown(inner);
+                    let offset = utf16_len(&out);
+                    for entity in &mut inner_entities {
+                        shift_entity(entity, offset);
+                    }
+                    entities.extend(inner_entities);
+                    out += &plain;
+                    let length = utf16_len(&plain);
+                    if length > 0 {
                         entities.push(match kind {
                             0 => tl::enums::MessageEntity::Bold(
                                 tl::types::MessageEntityBold { offset, length },
@@ -2853,28 +2994,31 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
                                 tl::types::MessageEntitySpoiler { offset, length },
                             ),
                         });
-                        i += 2 + end + 2;
-                        matched = true;
-                        break;
                     }
+                    i += 2 + end + 2;
+                    matched = true;
+                    break;
                 }
             }
         }
         if matched {
             continue;
         }
-        // `code`
-        if rest.starts_with('`') {
-            if let Some(end) = rest[1..].find('`') {
-                if end > 0 {
-                    let inner = strip_controls(&rest[1..1 + end]);
+        // `code` (content may contain \` escapes)
+        if rest.starts_with('`') && !rest.starts_with("```") {
+            if let Some(close) = find_code_close(rest, 1) {
+                if close > 1 {
+                    let inner =
+                        unescape_code(&strip_controls(&rest[1..close]));
                     let offset = utf16_len(&out);
                     let length = utf16_len(&inner);
                     out += &inner;
-                    entities.push(tl::enums::MessageEntity::Code(
-                        tl::types::MessageEntityCode { offset, length },
-                    ));
-                    i += 1 + end + 1;
+                    if length > 0 {
+                        entities.push(tl::enums::MessageEntity::Code(
+                            tl::types::MessageEntityCode { offset, length },
+                        ));
+                    }
+                    i += close + 1;
                     continue;
                 }
             }
@@ -2886,6 +3030,55 @@ fn parse_markdown(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
         i += c.len_utf8();
     }
     (out, entities)
+}
+
+/// Scan `[label](url)` at the start of `rest`, honouring
+/// `\`-escapes in both parts. Returns (label, url, bytes consumed).
+fn scan_link(rest: &str) -> Option<(&str, &str, usize)> {
+    debug_assert!(rest.starts_with('['));
+    let mut i = 1;
+    let label_end = loop {
+        if i >= rest.len() {
+            return None;
+        }
+        if rest[i..].starts_with("](") {
+            break i;
+        }
+        if rest[i..].starts_with('\\')
+            && rest[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| MD_ESCAPABLE.contains(&c))
+        {
+            i += 1 + rest[i + 1..].chars().next().unwrap().len_utf8();
+        } else {
+            i += rest[i..].chars().next().unwrap().len_utf8();
+        }
+    };
+    let url_start = label_end + 2;
+    let mut j = url_start;
+    loop {
+        if j >= rest.len() {
+            return None;
+        }
+        if rest[j..].starts_with(')') {
+            return Some((
+                &rest[1..label_end],
+                &rest[url_start..j],
+                j + 1,
+            ));
+        }
+        if rest[j..].starts_with('\\')
+            && rest[j + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| MD_ESCAPABLE.contains(&c))
+        {
+            j += 1 + rest[j + 1..].chars().next().unwrap().len_utf8();
+        } else {
+            j += rest[j..].chars().next().unwrap().len_utf8();
+        }
+    }
 }
 
 fn shift_entity(entity: &mut tl::enums::MessageEntity, by: i32) {
@@ -2903,17 +3096,77 @@ fn shift_entity(entity: &mut tl::enums::MessageEntity, by: i32) {
     }
 }
 
+/// Decode the HTML entities MuseMaid producers emit
+/// (`html.escape` output: &amp; &lt; &gt; &quot; &#x27;) plus
+/// &apos; and numeric &#NN; / &#xHH; forms. Single pass, so
+/// `&amp;lt;` decodes to `&lt;`, not `<`. Unknown entities stay
+/// literal.
+fn decode_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out += &rest[..amp];
+        rest = &rest[amp..];
+        let Some(semi) = rest.find(';').filter(|&n| n <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out += rest;
+    out
+}
+
 /// Minimal HTML: <b> <i> <u> <s> <code> <pre> <a href="..">, with
-/// &amp; &lt; &gt; &quot; unescaping. Unknown tags are dropped.
+/// entity unescaping (see [`decode_html_entities`]). Unknown tags
+/// are dropped; a `<` that does not start a tag (`a < b`, `<3`)
+/// stays literal instead of eating text up to the next `>`.
 fn parse_html(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
     let mut out = String::new();
     let mut entities = Vec::new();
     let mut stack: Vec<(String, i32, Option<String>)> = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some(tag_end) = rest.strip_prefix('<').and_then(|r| r.find('>')) {
-            let tag = &rest[1..1 + tag_end];
-            rest = &rest[tag_end + 2..];
+        // A tag is `<` + optional `/` + ASCII letter ... `>`.
+        let tag_body = rest.strip_prefix('<').and_then(|r| {
+            let name_start = r.strip_prefix('/').unwrap_or(r);
+            name_start
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                .then(|| r.find('>').map(|end| &r[..end]))
+                .flatten()
+        });
+        if let Some(tag) = tag_body {
+            rest = &rest[tag.len() + 2..];
             if let Some(name) = tag.strip_prefix('/') {
                 let name = name.trim().to_ascii_lowercase();
                 if let Some(pos) =
@@ -2972,12 +3225,13 @@ fn parse_html(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
                     tag.split("href=")
                         .nth(1)
                         .map(|v| {
-                            v.trim()
-                                .trim_matches(|c| c == '"' || c == '\'')
-                                .split(|c| c == '"' || c == '\'' || c == ' ')
-                                .next()
-                                .unwrap_or("")
-                                .to_string()
+                            decode_html_entities(
+                                v.trim()
+                                    .trim_matches(|c| c == '"' || c == '\'')
+                                    .split(|c| c == '"' || c == '\'' || c == ' ')
+                                    .next()
+                                    .unwrap_or(""),
+                            )
                         })
                         .filter(|v| !v.is_empty())
                 } else {
@@ -2992,13 +3246,13 @@ fn parse_html(text: &str) -> (String, Vec<tl::enums::MessageEntity>) {
             continue;
         }
         // Text chunk up to the next tag.
-        let end = rest.find('<').unwrap_or(rest.len());
-        let chunk = if end == 0 { &rest[..1] } else { &rest[..end] };
-        out += &chunk
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&");
+        let end = if rest.starts_with('<') {
+            rest[1..].find('<').map(|n| n + 1).unwrap_or(rest.len())
+        } else {
+            rest.find('<').unwrap_or(rest.len())
+        };
+        let chunk = &rest[..end];
+        out += &decode_html_entities(chunk);
         rest = &rest[chunk.len()..];
     }
     (out, entities)
@@ -3297,6 +3551,99 @@ mod tests {
             .expect("pre entity");
         assert_eq!(pre.offset + pre.length, utf16_len(&plain));
         assert!(plain.ends_with("bin\nvar"));
+    }
+
+
+    #[test]
+    fn markdown_escapes_render_verbatim() {
+        // Escaped markers (musemaid_core::markdown::escape output)
+        // produce no entities and lose only the backslashes.
+        let (plain, entities) =
+            parse_markdown(r"a\*\*b \_\_c\-\- \|\|d\|\| \`e\` \[f\]\(g\) \\h");
+        assert_eq!(plain, "a**b __c-- ||d|| `e` [f](g) \\h");
+        assert!(entities.is_empty(), "{entities:?}");
+        // Backslash before a non-marker stays literal.
+        let (plain, _) = parse_markdown(r"C:\Users\nobody");
+        assert_eq!(plain, r"C:\Users\nobody");
+        // Escaped name inside intended formatting / link label:
+        // the formatting applies, the name cannot break out.
+        let (plain, entities) =
+            parse_markdown(r"**a\*\*b** [x\]y](tg://user?id=1)");
+        assert_eq!(plain, "a**b x]y");
+        assert!(entities
+            .iter()
+            .any(|e| matches!(e, tl::enums::MessageEntity::Bold(_))));
+        let url = entities.iter().find_map(|e| match e {
+            tl::enums::MessageEntity::TextUrl(u) => Some(u.url.clone()),
+            _ => None,
+        });
+        assert_eq!(url.as_deref(), Some("tg://user?id=1"));
+        // Escaped ) inside a URL does not end the link.
+        let (plain, entities) =
+            parse_markdown(r"[x](https://example.com/a\)b)");
+        assert_eq!(plain, "x");
+        let url = entities.iter().find_map(|e| match e {
+            tl::enums::MessageEntity::TextUrl(u) => Some(u.url.clone()),
+            _ => None,
+        });
+        assert_eq!(url.as_deref(), Some("https://example.com/a)b"));
+    }
+
+    #[test]
+    fn markdown_plain_text_is_not_eaten_as_formatting() {
+        // CLI flags, shell operators and spaced math stay literal
+        // (flanking rules), with no entities.
+        for text in [
+            "run --help --version now",
+            "cmd || fallback || other",
+            "2 ** 3 ** 4",
+            "a __ b __ c",
+            "[not a link] and [x](has space)",
+        ] {
+            let (plain, entities) = parse_markdown(text);
+            assert_eq!(plain, text, "{text}");
+            assert!(entities.is_empty(), "{text}: {entities:?}");
+        }
+        // Intended formatting still works, incl. ***bold-italic***.
+        let (plain, entities) =
+            parse_markdown("**b** __i__ --s-- ||sp|| ***both***");
+        assert_eq!(plain, "b i s sp both");
+        assert_eq!(entities.len(), 6, "{entities:?}");
+    }
+
+    #[test]
+    fn markdown_code_and_pre_escapes_round_trip() {
+        // \` inside code/pre is a literal backtick; other
+        // backslashes survive (escape_code output round-trips).
+        let (plain, entities) =
+            parse_markdown("`a\\`b \\\\d` and ```\nx\\`\\`\\`y\n```");
+        assert_eq!(plain, "a`b \\\\d and x```y");
+        assert!(entities
+            .iter()
+            .any(|e| matches!(e, tl::enums::MessageEntity::Code(_))));
+        assert!(entities
+            .iter()
+            .any(|e| matches!(e, tl::enums::MessageEntity::Pre(_))));
+    }
+
+    #[test]
+    fn html_entities_and_stray_angle_brackets() {
+        // html.escape output (incl. &#x27;) decodes back; href
+        // entities decode too; stray `<` stays literal.
+        let (plain, entities) = parse_html(
+            "<b>a &lt;b&gt; &amp; &#x27;c&#x27;</b> \
+             <a href=\"https://example.com/?a=1&amp;b=2\">x</a> \
+             1 < 2 and <3",
+        );
+        assert_eq!(plain, "a <b> & 'c' x 1 < 2 and <3");
+        let url = entities.iter().find_map(|e| match e {
+            tl::enums::MessageEntity::TextUrl(u) => Some(u.url.clone()),
+            _ => None,
+        });
+        assert_eq!(url.as_deref(), Some("https://example.com/?a=1&b=2"));
+        // &amp;lt; is the literal text &lt;, not <.
+        let (plain, _) = parse_html("&amp;lt;");
+        assert_eq!(plain, "&lt;");
     }
 
     #[test]

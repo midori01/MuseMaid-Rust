@@ -8,6 +8,7 @@
 
 pub mod command;
 pub mod config;
+pub mod markdown;
 pub mod plugin;
 
 pub use command::{parse_any, parse_command, ParsedCommand};

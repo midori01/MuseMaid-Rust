@@ -47,6 +47,10 @@
 //! [`SpeednextPlugin::handle`] has no language in its context and
 //! defaults to English (the configured user language).
 
+use musemaid_core::markdown::{
+    escape as md_escape, escape_code as md_escape_code,
+    escape_url as md_escape_url,
+};
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -317,7 +321,7 @@ pub fn format_result(r: &SpeedResult, en: bool) -> String {
     };
     format!(
         "> **⚡️SPEEDTEST by Cloudflare [@{}{}]({})**\n\
-         `Name``  ``{}`` `[{as_info}](https://bgp.tools/{as_info})\n\
+         `Name``  ``{}`` `[{as_label}](https://bgp.tools/{as_url})\n\
          `Node``  ``Cloudflare` - `speed.cloudflare.com`\n\
          `Conn``  ``{conn}` - `{iface}` - `MTU` `{mtu}`\n\
          `Ping``  `⇔`{ping:.1}ms`` `±`{jitter:.1}ms`\n\
@@ -325,12 +329,13 @@ pub fn format_result(r: &SpeedResult, en: bool) -> String {
          `Data``  `↓`{down_data}`` `↑`{up_data}`\n\
          `Stat``  `RX `{rx}`` `TX `{tx}`\n\
          `Time``  ``{timestamp}`",
-        r.ip.cc_code,
+        md_escape(&r.ip.cc_code),
         r.ip.cc_flag,
-        r.ip.cc_link,
-        name,
-        as_info = r.ip.as_info,
-        iface = r.iface,
+        md_escape_url(&r.ip.cc_link),
+        md_escape_code(name),
+        as_label = md_escape(&r.ip.as_info),
+        as_url = md_escape_url(&r.ip.as_info),
+        iface = md_escape_code(&r.iface),
         mtu = r.mtu,
         ping = r.ping,
         jitter = r.jitter,
@@ -421,7 +426,7 @@ pub fn set_message(server_id: &str, en: bool) -> String {
     let _ = en;
     format!(
         "> **⚡️SPEEDTEST by Cloudflare**\n\
-         `Default server has been set to {server_id} (kept for compatibility; selection is automatic).`"
+         `Default server has been set to {} (kept for compatibility; selection is automatic).`", md_escape_code(server_id)
     )
 }
 
@@ -438,7 +443,7 @@ pub fn config_message(server_id: Option<&str>, en: bool) -> String {
     format!(
         "> **⚡️SPEEDTEST by Cloudflare**\n\
          `Default Server: {}\nEngine: {SPEEDTEST_VERSION}\nStreams: {DOWN_STREAMS} down / {UP_STREAMS} up`",
-        server_id.unwrap_or("Auto")
+        md_escape_code(server_id.unwrap_or("Auto"))
     )
 }
 
@@ -1379,7 +1384,7 @@ impl Plugin for SpeednextPlugin {
                 let outcome = match self.store.save(Some(&id)) {
                     Ok(()) => PluginOutcome::Edit(set_message(&id, true)),
                     Err(e) => PluginOutcome::Edit(format!(
-                        "> **⚡️SPEEDTEST by Cloudflare**\n`Failed to save default server: {e}`"
+                        "> **⚡️SPEEDTEST by Cloudflare**\n`Failed to save default server: {}`", md_escape_code(&e.to_string())
                     )),
                 };
                 Box::pin(async move { outcome })

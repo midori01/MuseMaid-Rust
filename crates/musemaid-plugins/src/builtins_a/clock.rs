@@ -15,6 +15,7 @@
 //! Config inputs mirror `Config.REGION` / `TIME_FORM` / `DATE_FORM`.
 
 use super::{Action, Lang};
+use musemaid_core::markdown::{escape as md_escape, escape_code as md_escape_code};
 use std::fmt;
 
 pub const COMMAND: &str = "time";
@@ -293,10 +294,10 @@ pub fn handle(
     let local = now_unix + offset as i64;
     Ok(vec![Action::Edit(format!(
         "**{} {}：**\n`{} {}`",
-        display_name,
+        md_escape(&display_name),
         lang.get("time_time"),
-        strftime(&date_form, local),
-        strftime(&time_form, local),
+        md_escape_code(&strftime(&date_form, local)),
+        md_escape_code(&strftime(&time_form, local)),
     ))])
 }
 

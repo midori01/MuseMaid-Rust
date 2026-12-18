@@ -7,6 +7,8 @@
 //! Scheduling, `update_profile` and `get_me` are transport concerns;
 //! everything decidable offline lives here.
 
+use musemaid_core::markdown::escape as md_escape;
+
 /// APScheduler job id in Python (`id="autochangename"`).
 pub const JOB_ID: &str = "autochangename";
 
@@ -473,7 +475,7 @@ pub fn verify_first_name(expected: &str, actual: &str) -> Result<(), &'static st
 /// after `!`). `traceback` is the formatted exception text the
 /// transport layer captured.
 pub fn format_failure_log(traceback: &str) -> String {
-    format!("更新失败! \n{traceback}")
+    format!("更新失败! \n{}", md_escape(traceback))
 }
 
 #[cfg(test)]

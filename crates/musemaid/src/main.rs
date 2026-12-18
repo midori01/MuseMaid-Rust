@@ -301,6 +301,9 @@ fn run_mode(_args: &Args, _config: Config, _prefix: &str) -> ExitCode {
 #[cfg(feature = "login")]
 mod wiring {
     use super::*;
+    use musemaid_core::markdown::{
+        escape as md_escape, escape_code as md_escape_code,
+    };
     use musemaid_core::plugin::BoxFuture;
     use musemaid_plugins::builtins_a::{self, avoid, clock, help, sudo};
     use musemaid_plugins::builtins_b::{self, account, message as msg_mod, prune, status};
@@ -925,7 +928,7 @@ mod wiring {
                                     (_, Some(title)) => title.clone(),
                                     _ => id.to_string(),
                                 };
-                                displays.insert(id, name);
+                                displays.insert(id, md_escape(&name));
                             }
                         }
                         let reply_target = inv
@@ -951,7 +954,7 @@ mod wiring {
                         state.lock().unwrap().save();
                         match result {
                             Ok(actions) => convert_a(actions),
-                            Err(e) => edit(format!("sudo: {e}")),
+                            Err(e) => edit(format!("sudo: {}", md_escape(&e.to_string()))),
                         }
                     })
                 }),
@@ -1009,7 +1012,7 @@ mod wiring {
                             &args,
                         ) {
                             Ok(actions) => convert_a(actions),
-                            Err(e) => edit(format!("time: {e:?}")),
+                            Err(e) => edit(format!("time: {}", md_escape(&format!("{e:?}")))),
                         }
                     })
                 }),
@@ -1594,7 +1597,7 @@ mod wiring {
                                 inv.thread_id.map(|id| id as i64),
                             ) {
                                 Ok(actions) => convert_b(actions),
-                                Err(e) => edit(format!("selfprune: {e}")),
+                                Err(e) => edit(format!("selfprune: {}", md_escape(&e.to_string()))),
                             }
                         } else {
                             let reply_from = inv.reply.as_ref().map(|reply| {
@@ -2145,7 +2148,7 @@ mod wiring {
                             let _ = inv;
                             actions
                         }
-                        Err(e) => edit(format!("backup: {e}")),
+                        Err(e) => edit(format!("backup: {}", md_escape(&e.to_string()))),
                     }
                 })
                 })
@@ -2174,16 +2177,16 @@ mod wiring {
                         .and_then(|r| r);
                     match res {
                         Ok((tag, false)) => {
-                            edit(format!("Already up to date ({tag})."))
+                            edit(format!("Already up to date ({}).", md_escape(&tag)))
                         }
                         Ok((tag, true)) => vec![
                             Action::Edit(format!(
-                                "Updated to {tag}. Restarting…"
+                                "Updated to {}. Restarting…", md_escape(&tag)
                             )),
                             Action::SleepSecs(1),
                             Action::RestartProcess,
                         ],
-                        Err(e) => edit(format!("Update failed: {e}")),
+                        Err(e) => edit(format!("Update failed: {}", md_escape(&e.to_string()))),
                     }
                 })
             }),
@@ -2384,7 +2387,7 @@ mod wiring {
                                 tp.client().iter_participants(inv.chat_peer);
                             let count = match iter.total().await {
                                 Ok(total) => total as i64,
-                                Err(e) => return edit(format!("dc: {e}")),
+                                Err(e) => return edit(format!("dc: {}", md_escape(&e.to_string()))),
                             };
                             match dc::decide_group(count, &inv.command.raw_args, true) {
                                 dc::GroupAction::Edit(text) => {
@@ -2410,7 +2413,7 @@ mod wiring {
                                             }
                                             Ok(None) => break,
                                             Err(e) => {
-                                                return edit(format!("dc: {e}"))
+                                                return edit(format!("dc: {}", md_escape(&e.to_string())))
                                             }
                                         }
                                     }
@@ -2732,7 +2735,7 @@ mod wiring {
                         {
                             Ok(mid) => waiting_id = mid,
                             Err(e) => backend.log(&format!(
-                                "public -sum bot waiting failed: {e}"
+                                "public -sum bot waiting failed: {}", md_escape(&e.to_string())
                             )),
                         }
                     }
@@ -2801,13 +2804,15 @@ mod wiring {
                                     let _ = run_bot(sum::BotJob::edit_text(
                                         inv.chat_id,
                                         id,
+                                        // Bot edit_text is plain
+                                        // text (no parse_mode).
                                         format!("sum: {e}"),
                                     ))
                                     .await;
                                 }
                                 return Vec::new();
                             }
-                            return edit(format!("sum: {e}"));
+                            return edit(format!("sum: {}", md_escape(&e.to_string())));
                         }
                     };
                     if !public {
@@ -2919,7 +2924,7 @@ mod wiring {
                         match run_bot(job).await {
                             Ok(_) => delivered = true,
                             Err(e) => {
-                                backend.log(&format!("public -sum bot delivery failed: {e}"))
+                                backend.log(&format!("public -sum bot delivery failed: {}", md_escape(&e.to_string())))
                             }
                         }
                         backend.finish_delivery(&delivery);
@@ -2981,7 +2986,7 @@ mod wiring {
                                     break;
                                 }
                                 Err(e) => {
-                                    backend.log(&format!("delivery step failed: {e}"));
+                                    backend.log(&format!("delivery step failed: {}", md_escape(&e.to_string())));
                                 }
                             }
                         }
@@ -3348,7 +3353,7 @@ mod wiring {
                                 Ok(()) => edit(speednext::set_message(&id, true)),
                                 Err(e) => edit(format!(
                                     "> **⚡️SPEEDTEST by Cloudflare**\n\
-                                     `Failed to save default server: {e}`"
+                                     `Failed to save default server: {}`", md_escape_code(&e.to_string())
                                 )),
                             }
                         }
@@ -3631,7 +3636,7 @@ mod wiring {
                             vec![Action::Reply(text)]
                         }
                         Ok(musemaid_core::plugin::PluginOutcome::None) => Vec::new(),
-                        Err(e) => edit(format!("dme: {e}")),
+                        Err(e) => edit(format!("dme: {}", md_escape(&e.to_string()))),
                     }
                 })
             }),
@@ -3754,7 +3759,7 @@ mod wiring {
                                 user_id,
                                 mention: match &reply.sender_first_name {
                                     Some(first) => format!(
-                                        "[{first}](tg://user?id={user_id})"
+                                        "[{}](tg://user?id={user_id})", md_escape(first)
                                     ),
                                     None => user_id.to_string(),
                                 },

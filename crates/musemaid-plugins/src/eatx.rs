@@ -60,6 +60,7 @@
 //! verbs from a remote config are user data and pass through
 //! untranslated, except the two built-ins (吃头像/踢人).
 
+use musemaid_core::markdown::escape as md_escape;
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -568,17 +569,17 @@ pub fn generating_message(
             "踢人" => "kick",
             other => other,
         };
-        format!("Generating {verb} image . . .")
+        format!("Generating {} image . . .", md_escape(verb))
     } else {
-        format!("正在生成 {verb} 图片中 . . .")
+        format!("正在生成 {} 图片中 . . .", md_escape(verb))
     }
 }
 
 pub fn set_default_message(id: &TemplateId, en: bool) -> String {
     if en {
-        format!("Default config set to: {}", id.as_str())
+        format!("Default config set to: {}", md_escape(&id.as_str()))
     } else {
-        format!("已经设置默认配置为：{}", id.as_str())
+        format!("已经设置默认配置为：{}", md_escape(&id.as_str()))
     }
 }
 
@@ -609,9 +610,9 @@ pub fn template_list_from_keys(keys: &[(&String, &Position)], en: bool) -> Strin
     }
     let txt = txt.strip_prefix(sep).unwrap_or(&txt);
     if en {
-        format!("Available templates:\n{txt}")
+        format!("Available templates:\n{}", md_escape(txt))
     } else {
-        format!("目前已有的模版列表如下：\n{txt}")
+        format!("目前已有的模版列表如下：\n{}", md_escape(txt))
     }
 }
 
@@ -619,25 +620,25 @@ pub fn template_list_from_keys(keys: &[(&String, &Position)], en: bool) -> Strin
 /// (chained layer uses `mask<next>.png` as the suffix instead).
 pub fn template_load_error(suffix: &str, en: bool) -> String {
     if en {
-        format!("Failed to load image template; please check and update the config: {suffix}")
+        format!("Failed to load image template; please check and update the config: {}", md_escape(suffix))
     } else {
-        format!("图片模版加载出错，请检查并更新配置：{suffix}")
+        format!("图片模版加载出错，请检查并更新配置：{}", md_escape(suffix))
     }
 }
 
 pub fn download_file_error(url: &str, en: bool) -> String {
     if en {
-        format!("Failed to download file, url: {url}")
+        format!("Failed to download file, url: {}", md_escape(url))
     } else {
-        format!("下载文件异常，url：{url}")
+        format!("下载文件异常，url：{}", md_escape(url))
     }
 }
 
 pub fn send_sticker_error(error: &str, en: bool) -> String {
     if en {
-        format!("Failed to send sticker: {error}")
+        format!("Failed to send sticker: {}", md_escape(error))
     } else {
-        format!("发送贴纸失败: {error}")
+        format!("发送贴纸失败: {}", md_escape(error))
     }
 }
 
@@ -652,19 +653,19 @@ pub fn update_templates_message(
     if en {
         let mut s = "Template update complete".to_string();
         if !success.is_empty() {
-            s.push_str(&format!("\nSuccessful templates: {}", success.join(", ")));
+            s.push_str(&format!("\nSuccessful templates: {}", success.iter().map(|n| md_escape(n)).collect::<Vec<_>>().join(", ")));
         }
         if !failure.is_empty() {
-            s.push_str(&format!("\nFailed templates: {}", failure.join(", ")));
+            s.push_str(&format!("\nFailed templates: {}", failure.iter().map(|n| md_escape(n)).collect::<Vec<_>>().join(", ")));
         }
         s
     } else {
         let mut s = "更新模版完成".to_string();
         if !success.is_empty() {
-            s.push_str(&format!("\n成功模版如下：{}", success.join("，")));
+            s.push_str(&format!("\n成功模版如下：{}", success.iter().map(|n| md_escape(n)).collect::<Vec<_>>().join("，")));
         }
         if !failure.is_empty() {
-            s.push_str(&format!("\n失败模版如下：{}", failure.join("，")));
+            s.push_str(&format!("\n失败模版如下：{}", failure.iter().map(|n| md_escape(n)).collect::<Vec<_>>().join("，")));
         }
         s
     }

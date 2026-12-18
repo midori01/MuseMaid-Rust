@@ -22,6 +22,7 @@
 //! plugin-wide convention. The scaffold [`ServicePlugin::handle`]
 //! defaults to English.
 
+use musemaid_core::markdown::{escape as md_escape, escape_code as md_escape_code};
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::sync::Arc;
 
@@ -83,7 +84,7 @@ pub fn capitalize_python(s: &str) -> String {
 /// `f"An error occurred while fetching service details: {str(e)}"`.
 pub fn format_execute_error(error: &str, en: bool) -> String {
     let _ = en;
-    format!("An error occurred while fetching service details: {error}")
+    format!("An error occurred while fetching service details: {}", md_escape(error))
 }
 
 /// Render the command output exactly as service.py does, including
@@ -112,10 +113,10 @@ pub fn format_execute_error(error: &str, en: bool) -> String {
 pub fn render_service_details(service_name: &str, result: &str, en: bool) -> String {
     let _ = en;
     if result.contains("not be found") {
-        return format!("Service '{service_name}' could not be found.");
+        return format!("Service '{}' could not be found.", md_escape(service_name));
     }
     if result.contains("inactive") {
-        return format!("Service '{service_name}' is inactive (dead).");
+        return format!("Service '{}' is inactive (dead).", md_escape(service_name));
     }
 
     let mut lines: Vec<String> = result.lines().map(str::to_string).collect();
@@ -146,9 +147,9 @@ pub fn render_service_details(service_name: &str, result: &str, en: bool) -> Str
 
     let result = lines.join("\n");
     format!(
-        "**{} Service Details**\n```{}```",
-        capitalize_python(service_name),
-        result.trim()
+        "**{} Service Details**\n```\n{}\n```",
+        md_escape(&capitalize_python(service_name)),
+        md_escape_code(result.trim())
     )
 }
 
@@ -276,13 +277,15 @@ mod tests {
         assert_eq!(
             out,
             "**Musemaid Service Details**\n\
-             ```active (running)\n\
+             ```\n\
+             active (running)\n\
              Started: Thu 2026-12-17 10:00:00 JST\n\
              Uptime: 6h\n\
              Main PID: 1234 (python)\n\
              Tasks: 12 (limit: 4915)\n\
              Memory: 128.0M\n\
-             CPU: 3min 20.5s```"
+             CPU: 3min 20.5s\n\
+             ```"
         );
     }
 
@@ -316,7 +319,7 @@ mod tests {
         // Empty output (grep matched nothing): empty code block.
         assert_eq!(
             render_service_details("musemaid", "", false),
-            "**Musemaid Service Details**\n``````"
+            "**Musemaid Service Details**\n```\n\n```"
         );
         // Active without "since": original unstripped line kept
         // (visible when it is not first; the final result.strip()
@@ -327,7 +330,7 @@ mod tests {
         // by the final result.strip() when it is the last line...
         let out =
             render_service_details("svc", "Active: active (running) since Thu 2026-12-17", false);
-        assert!(out.contains("Uptime:```"), "{out:?}");
+        assert!(out.contains("Uptime:\n```"), "{out:?}");
         // ...but preserved mid-output.
         let out = render_service_details(
             "svc",

@@ -13,6 +13,7 @@
 //! `application_language` is `"en"`, so [`PruneStrings::EN`] is the
 //! default and [`PruneStrings::ZH_CN`] is provided for parity checks.
 
+use musemaid_core::markdown::escape as md_escape;
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::fmt;
 use std::sync::Arc;
@@ -469,7 +470,7 @@ impl Plugin for DmePlugin {
             match &self.backend {
                 Some(backend) => match run_dme(backend.as_ref(), &req, &PruneStrings::EN).await {
                     Ok(outcome) => outcome,
-                    Err(e) => PluginOutcome::Edit(format!("dme: {e}")),
+                    Err(e) => PluginOutcome::Edit(format!("dme: {}", md_escape(&e.to_string()))),
                 },
                 None => match plan(&req.args, req.reply_to_message_id, req.message_id) {
                     Err(ArgError) => {

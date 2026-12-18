@@ -20,6 +20,7 @@
 //! [`NmslPlugin::handle`] has no language in its context and
 //! defaults to English (the configured user language).
 
+use musemaid_core::markdown::escape as md_escape;
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::fmt;
 use std::sync::Arc;
@@ -91,12 +92,12 @@ pub fn format_ban_success(
     if en {
         format!(
             "User {user_mention} (`{user_id}`) has been banned from group {} (`{chat_id}`).",
-            chat_title.unwrap_or("None")
+            md_escape(chat_title.unwrap_or("None"))
         )
     } else {
         format!(
             "用户 {user_mention} (`{user_id}`) 已在群组 {} (`{chat_id}`) 被封禁。",
-            chat_title.unwrap_or("None")
+            md_escape(chat_title.unwrap_or("None"))
         )
     }
 }
@@ -104,9 +105,9 @@ pub fn format_ban_success(
 /// `f"出现错误：{e}"` for any non-ChatAdminRequired exception.
 pub fn format_error(error: &str, en: bool) -> String {
     if en {
-        format!("An error occurred: {error}")
+        format!("An error occurred: {}", md_escape(error))
     } else {
-        format!("出现错误：{error}")
+        format!("出现错误：{}", md_escape(error))
     }
 }
 

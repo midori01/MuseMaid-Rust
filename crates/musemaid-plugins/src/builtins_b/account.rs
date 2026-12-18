@@ -7,6 +7,9 @@
 //! take its result as an input — see gaps in the module report.
 
 use super::{Action, CommandSpec, Lang};
+use musemaid_core::markdown::{
+    escape as md_escape, escape_code as md_escape_code,
+};
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "profile", description_key: "profile_des", parameters: Some("<username>"), outgoing: false, need_admin: false },
@@ -234,13 +237,15 @@ pub fn format_profile_caption(lang: Lang, user: &UserProfile) -> Result<String, 
             lang.get("profile_e_no")
         ));
     }
-    let first_name = first_raw.replace('\u{2060}', "");
+    // Names are user-controlled: escape so `__`/`**`/`[x](url)`
+    // in a name cannot break the caption or the mention link.
+    let first_name = md_escape(&first_raw.replace('\u{2060}', ""));
     let last_name = match &user.last_name {
-        Some(name) => name.replace('\u{2060}', ""),
+        Some(name) => md_escape(&name.replace('\u{2060}', "")),
         None => lang.get("profile_noset").to_string(),
     };
     let username = match &user.username {
-        Some(name) => format!("@{name}"),
+        Some(name) => format!("@{}", md_escape(name)),
         None => lang.get("profile_noset").to_string(),
     };
     let user_type = if user.is_bot { "Bot" } else { lang.get("profile_user") };
@@ -432,12 +437,14 @@ pub fn run_block(
     );
     if done {
         actions.push(Action::Edit(format!(
-            "{} `{user}`",
-            lang.get(kind.success_key())
+            "{} `{}`",
+            lang.get(kind.success_key()),
+            md_escape_code(&user)
         )));
     } else {
         actions.push(Action::Edit(format!(
-            "`{user}` {}",
+            "`{}` {}",
+            md_escape_code(&user),
             lang.get(kind.exist_key())
         )));
     }
@@ -579,6 +586,13 @@ mod tests {
         assert!(format_profile_caption(Lang::en(), &bot)
             .unwrap()
             .contains("Type: Bot"));
+        // A name full of markers cannot break the caption or
+        // inject its own link over the mention.
+        let mut evil = user();
+        evil.first_name = Some("a**b](https://evil.example) __c__".into());
+        let caption = format_profile_caption(Lang::en(), &evil).unwrap();
+        assert!(caption.contains(r"a\*\*b\]\(https://evil.example\) _\_c_\_"), "{caption}");
+        assert!(caption.ends_with(r"[a\*\*b\]\(https://evil.example\) _\_c_\_](tg://user?id=42)"), "{caption}");
         let mut noname = user();
         noname.first_name = None;
         assert_eq!(

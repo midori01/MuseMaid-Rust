@@ -2,6 +2,7 @@
 //! (No pin/unpin in this tree's `message.py`.)
 
 use super::{py_int, Action, CommandSpec, Lang};
+use musemaid_core::markdown::{escape as md_escape, escape_code as md_escape_code};
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "id", description_key: "id_des", parameters: None, outgoing: true, need_admin: false },
@@ -100,15 +101,15 @@ fn render_user_block(lang: Lang, header: &str, user: &IdUser) -> String {
         text += &format!("\nis_bot: {}", lang.get("id_is_bot_yes"));
     }
     match &user.first_name {
-        Some(name) => text += &format!("\nfirst_name: `{name}`"),
+        Some(name) => text += &format!("\nfirst_name: `{}`", md_escape_code(name)),
         // Python: "`" + None raises TypeError → dead-account line.
         None => text += &format!("\n**{}**", lang.get("id_da")),
     }
     if let Some(name) = &user.last_name {
-        text += &format!("\nlast_name: `{name}`");
+        text += &format!("\nlast_name: `{}`", md_escape_code(name));
     }
     if let Some(name) = &user.username {
-        text += &format!("\nusername: @{name}");
+        text += &format!("\nusername: @{}", md_escape(name));
     }
     if let Some(dc) = user.dc_id.filter(|d| *d != 0) {
         text += &format!("\ndc: `{dc}`");
@@ -130,29 +131,29 @@ pub fn format_id(
     let mut text = format!("Message ID: `{message_id}`\n\n**Chat**\nid:`{}`\n", chat.id);
     if chat.kind == IdChatKind::Private {
         match &chat.first_name {
-            Some(name) => text += &format!("first_name: `{name}`\n"),
+            Some(name) => text += &format!("first_name: `{}`\n", md_escape_code(name)),
             None => text += &format!("**{}**\n", lang.get("id_da")),
         }
         if let Some(name) = &chat.last_name {
-            text += &format!("last_name: `{name}`\n");
+            text += &format!("last_name: `{}`\n", md_escape_code(name));
         }
         if let Some(Some(name)) = &chat.username {
-            text += &format!("username: @{name}\n");
+            text += &format!("username: @{}\n", md_escape(name));
         }
     }
     if matches!(chat.kind, IdChatKind::Supergroup | IdChatKind::Channel) {
         // f"title: `{title}`" — None renders as "None" here.
         text += &format!(
             "title: `{}`\n",
-            chat.title.as_deref().unwrap_or("None")
+            md_escape_code(chat.title.as_deref().unwrap_or("None"))
         );
         if let Some(topic) = &chat.topic {
-            text += &format!("topic title: `{}`\n", topic.title);
+            text += &format!("topic title: `{}`\n", md_escape_code(&topic.title));
             text += &format!("topic ID: `{}`\n", topic.id);
         }
         match &chat.username {
             None => return Err(IdError::LeaveNotGroup),
-            Some(Some(name)) => text += &format!("username: @{name}\n"),
+            Some(Some(name)) => text += &format!("username: @{}\n", md_escape(name)),
             Some(None) => {}
         }
         text += &format!(
@@ -163,43 +164,44 @@ pub fn format_id(
     if let Some(reply) = reply {
         text += &format!("\n{}\nMessage ID: `{}`", lang.get("id_hint"), reply.id);
         if let Some(fid) = &reply.photo_file_id {
-            text += &format!("\nphoto_id: `{fid}`");
+            text += &format!("\nphoto_id: `{}`", md_escape_code(fid));
         }
         if let Some(fid) = &reply.video_file_id {
-            text += &format!("\nvideo_id: `{fid}`");
+            text += &format!("\nvideo_id: `{}`", md_escape_code(fid));
         }
         if let Some(fid) = &reply.document_file_id {
-            text += &format!("\ndocument_id: `{fid}`");
+            text += &format!("\ndocument_id: `{}`", md_escape_code(fid));
         }
         if let Some(user) = &reply.from_user {
             text += &render_user_block(lang, "User", user);
         }
         if let Some(sender) = &reply.sender_chat {
             let title = sender.title.as_deref().ok_or(IdError::MissingTitle)?;
-            text += &format!("\n\n**Chat**\nid: `{}`\ntitle: `{title}`", sender.id);
+            text += &format!("\n\n**Chat**\nid: `{}`\ntitle: `{}`", sender.id, md_escape_code(title));
             if let Some(name) = &sender.username {
-                text += &format!("\nusername: @{name}");
+                text += &format!("\nusername: @{}", md_escape(name));
             }
         }
         if let Some(fwd) = &reply.forward_from_chat {
             let title = fwd.title.as_deref().ok_or(IdError::MissingTitle)?;
             text += &format!(
-                "\n\n**Forward From Channel**\nid: `{}`\ntitle: `{title}`",
-                fwd.id
+                "\n\n**Forward From Channel**\nid: `{}`\ntitle: `{}`",
+                fwd.id,
+                md_escape_code(title)
             );
             if let Some(name) = &fwd.username {
-                text += &format!("\nusername: @{name}");
+                text += &format!("\nusername: @{}", md_escape(name));
             }
             if let Some(mid) = reply.forward_from_message_id.filter(|m| *m != 0) {
                 text += &format!("\nmessage_id: `{mid}`");
             }
             if let Some(name) = &reply.forward_sender_name {
-                text += &format!("\npost_author: `{name}`");
+                text += &format!("\npost_author: `{}`", md_escape_code(name));
             }
         } else if let Some(user) = &reply.forward_from_user {
             text += &render_user_block(lang, "Forward From User", user);
         } else if let Some(name) = &reply.forward_sender_name {
-            text += &format!("\n\n**Forward From User**\nsender_name: `{name}`");
+            text += &format!("\n\n**Forward From User**\nsender_name: `{}`", md_escape_code(name));
         }
     }
     Ok(text)

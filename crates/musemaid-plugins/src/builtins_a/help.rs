@@ -16,6 +16,7 @@
 
 use super::sudo::PermissionEngine;
 use super::{Action, Lang};
+use musemaid_core::markdown::{escape as md_escape, escape_code as md_escape_code};
 
 pub const HELP_COMMAND: &str = "help";
 pub const HELP_RAW_COMMAND: &str = "help_raw";
@@ -53,12 +54,12 @@ pub fn build_use_text(
     format!(
         "**{}:** `{}{} {}`\n**{}:** `{}`\n{}",
         lang.get("use_method"),
-        prefix,
-        command,
-        parameters,
+        md_escape_code(prefix),
+        md_escape_code(command),
+        md_escape_code(parameters),
         lang.get("need_permission"),
-        permission,
-        description
+        md_escape_code(permission),
+        md_escape(description)
     )
 }
 
@@ -142,9 +143,9 @@ fn list_body(
                 desc_full.to_string()
             };
             if desc.is_empty() {
-                lines.push(format!("`{prefix}{}`", e.command));
+                lines.push(format!("`{}{}`", md_escape_code(prefix), md_escape_code(&e.command)));
             } else {
-                lines.push(format!("`{prefix}{}` — {desc}", e.command));
+                lines.push(format!("`{}{}` — {}", md_escape_code(prefix), md_escape_code(&e.command), md_escape(&desc)));
             }
         }
         if !lines.is_empty() {
@@ -194,7 +195,7 @@ pub fn handle_help(
     vec![Action::EditMarkdownNoPreview(format!(
         "{body}\n\n**{} \"{}help <{}>\" {}**",
         lang.get("help_send"),
-        prefix,
+        md_escape(prefix),
         lang.get("command"),
         lang.get("help_see"),
     ))]
@@ -218,7 +219,7 @@ pub fn handle_help_raw(
     vec![Action::EditMarkdownNoPreview(format!(
         "{body}\n\n**{} \"{}help <{}>\" {}**",
         lang.get("help_send"),
-        prefix,
+        md_escape(prefix),
         lang.get("command"),
         lang.get("help_see"),
     ))]
@@ -407,7 +408,7 @@ mod tests {
             `-ghost` — ghost description\n\
             `-help` — help description\n\
             `-sudo` — sudo description\n\n\
-            **Issue \"-help <command>\" to view help for a specific command.**";
+            **Issue \"\\-help <command>\" to view help for a specific command.**";
         for out in [
             handle_help(&entries(), &PermissionEngine::default(), SELF, Lang::en(), "-", ""),
             handle_help_raw(&entries(), &PermissionEngine::default(), SELF, Lang::en(), "-", ""),

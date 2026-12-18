@@ -11,6 +11,7 @@
 //! deliberate, visible divergence in those two lines only).
 
 use super::{py_float, py_round, Action, CommandSpec, Lang};
+use musemaid_core::markdown::{escape_code as md_escape_code, escape_html};
 use std::time::Duration;
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -74,7 +75,7 @@ pub fn sysinfo_loading(lang: Lang, silent: bool) -> Vec<Action> {
 
 /// Final edit for the command/not-found paths: `` f"`{result}`" ``.
 pub fn sysinfo_result_edit(result: &str) -> Action {
-    Action::Edit(format!("`{result}`"))
+    Action::Edit(format!("`{}`", md_escape_code(result)))
 }
 
 /// Is `name` on `PATH`? Python `shutil.which(name)` truthiness.
@@ -147,17 +148,17 @@ pub fn format_status(lang: Lang, host: &HostInfo, data: &StatusData) -> String {
     format!(
         "**{}** \n{}: `{}` \n{}: `{}` \n{}: `{}` \n{}: `{}` \n{}: `{}` \n{}: `{}`\n{}: `{}` / `{}`\n{}: `{}` / `{}`\n{}: `{} ({})`\n{}: `{}`\n{}: `{}`",
         lang.get("status_hint"),
-        lang.get("status_name"), host.node,
-        lang.get("status_platform"), host.platform,
-        lang.get("status_release"), host.release,
-        lang.get("status_python"), host.python_version,
-        lang.get("status_pyrogram"), host.pyrogram_version,
-        lang.get("status_pgm"), data.version,
+        lang.get("status_name"), md_escape_code(&host.node),
+        lang.get("status_platform"), md_escape_code(&host.platform),
+        lang.get("status_release"), md_escape_code(&host.release),
+        lang.get("status_python"), md_escape_code(&host.python_version),
+        lang.get("status_pyrogram"), md_escape_code(&host.pyrogram_version),
+        lang.get("status_pgm"), md_escape_code(&data.version),
         lang.get("status_cpu"), data.process_cpu_percent, data.cpu_percent,
         lang.get("status_ram"), data.process_ram_percent, data.ram_percent,
         lang.get("status_process_ram"), data.process_ram, data.process_ram_percent,
         lang.get("status_swap"), data.swap_percent,
-        lang.get("status_uptime"), data.run_time,
+        lang.get("status_uptime"), md_escape_code(&data.run_time),
     )
 }
 
@@ -718,15 +719,15 @@ impl NeofetchWin {
     pub fn render(&self) -> String {
         format!(
             "<code>{}@{}\n---------\nOS: {}\nUptime: {}\nMotherboard: {}\nCPU: {}\nGPU: {}\nMemory: {}\nDisk:\n{}</code>",
-            self.user_name,
-            self.host_name,
-            self.os_caption,
-            self.uptime,
-            self.motherboard,
-            self.cpu,
-            self.gpu,
-            self.ram,
-            self.disks.join("\n"),
+            escape_html(&self.user_name),
+            escape_html(&self.host_name),
+            escape_html(&self.os_caption),
+            escape_html(&self.uptime),
+            escape_html(&self.motherboard),
+            escape_html(&self.cpu),
+            escape_html(&self.gpu),
+            escape_html(&self.ram),
+            escape_html(&self.disks.join("\n")),
         )
     }
 }
