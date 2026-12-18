@@ -18,12 +18,24 @@ Grab the tarball for your architecture from
 `musemaid` + `login` binaries):
 
 ```sh
-tar xzf musemaid-rust-v0.1.0-linux-x86_64.tar.gz
-cd musemaid-rust-v0.1.0-linux-x86_64
+tar xzf musemaid-rust-v0.1.6-linux-x86_64.tar.gz
+cd musemaid-rust-v0.1.6-linux-x86_64
 cp config.example.toml musemaid.toml   # fill in api_id / api_hash
 ./login --config musemaid.toml         # QR scan or phone + 2FA
 ./musemaid --run --config musemaid.toml
 ```
+
+Runtime dependencies are handled for you: `deploy/install-deps.sh`
+(auto-run by `deploy/ensure.sh`) downloads a pinned, sha256-verified
+fastfetch into `~/musemaid-deploy/bin/` (for `-sysinfo`), installs
+Pillow into `~/musemaid-deploy/python-packages/` (image rendering
+for `-x` / `-s`), and fetches DejaVu fonts into
+`~/musemaid-deploy/fonts/`. The systemd unit puts the deploy `bin/`
+on `PATH` and `python-packages/` on `PYTHONPATH`, so everything
+survives VM replacement. The only system prerequisites are
+`curl python3 timeout date sh` (present on the Muse VM image; on
+Debian/Ubuntu the script apt-gets any that are missing when run as
+root or with passwordless sudo).
 
 ## Layout
 
@@ -78,7 +90,9 @@ The Muse VM restarts often and wipes `/etc` units, so keepalive is
 part of the design: a Muse hook (`deploy/hooks/`, install to
 `~/hooks/`) polls every 60s and runs `ensure.sh`, which
 reinstalls the systemd units (`musemaid.service`,
-`sum-inline.service`), restores fastfetch, and restarts the daemon
+`sum-inline.service`), auto-installs runtime deps
+(fastfetch/Pillow/fonts via `deploy/install-deps.sh`), and
+restarts the daemon
 whenever `desired-state` says `running`.
 
 ## `-sum` (Muse-native)

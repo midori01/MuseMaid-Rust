@@ -10,7 +10,8 @@ both against the same session.
 
 ```
 ~/musemaid-deploy/
-  bin/musemaid, bin/login, bin/fastfetch
+  bin/musemaid, bin/login, bin/fastfetch (auto-installed)
+  python-packages/ (Pillow, auto-installed), fonts/ (DejaVu)
   musemaid.toml            # real config, mode 600, NEVER commit/print
   data/musemaid.session, musemaid-state.txt
   data/sum/                 # -sum IPC: bot_token, requests, results
@@ -62,7 +63,10 @@ cd ~/musemaid-deploy
 2. Install hooks: copy `deploy/hooks/definitions/*.json` to
    `~/hooks/definitions/`, `deploy/hooks/scripts/*.sh` to
    `~/hooks/scripts/`. `musemaid-ensure` polls every 60s.
-3. `ensure.sh` then: restores fastfetch + sum-inline unit,
+3. `ensure.sh` then: runs `install-deps.sh` (pinned fastfetch
+   download + Pillow + DejaVu fonts into the deploy dir;
+   apt-gets missing curl/python3/coreutils on Debian/Ubuntu),
+   restores the sum-inline unit,
    reinstalls toolchain/binaries if missing, checks config+session,
    installs `musemaid.service` to /etc, enables + starts.
    Output `OK` / `REPAIRED` / `STOPPED` / `FAIL ...`; repairs wake

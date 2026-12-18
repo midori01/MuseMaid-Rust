@@ -16,7 +16,9 @@ UMask=0077
 # binary starts its in-process SOCKS5->HTTP CONNECT bridge from the
 # [proxy] kind="http" config; these env vars cover any other HTTP use
 # (and UpstreamProxy::from_env credential pickup).
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/home/hatch/musemaid-deploy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONPATH=/home/hatch/musemaid-deploy/python-packages
+Environment=MUSEMAID_FONT_DIR=/home/hatch/musemaid-deploy/fonts
 Environment=HOME=/home/hatch
 Environment=MUSEMAID_SUM_DIR=/home/hatch/musemaid-deploy/data/sum
 Environment=http_proxy=http://hatch-egress-proxy:3128

@@ -28,12 +28,26 @@ chmod 600 "$DEPLOY/musemaid.toml" "$DEPLOY/data/musemaid.session" "$DEPLOY/data/
 
 # Sync canonical copies repo -> deploy (when repo present).
 if [ -d "$REPO/deploy" ]; then
-  for f in ensure.sh musemaid.service sum-inline.service sum_inline_bot.py install-toolchain.sh; do
-    cmp -s "$REPO/deploy/$f" "$DEPLOY/$f" 2>/dev/null || cp "$REPO/deploy/$f" "$DEPLOY/$f" 2>/dev/null || true
+  for f in ensure.sh musemaid.service sum-inline.service sum_inline_bot.py install-toolchain.sh install-deps.sh; do
+    # Atomic tmp+mv: ensure.sh overwriting itself in place would
+    # corrupt the running bash (it reads the script incrementally);
+    # mv swaps the inode, the running copy keeps the old one.
+    if ! cmp -s "$REPO/deploy/$f" "$DEPLOY/$f" 2>/dev/null; then
+      cp "$REPO/deploy/$f" "$DEPLOY/.$f.tmp.$$" 2>/dev/null \
+        && chmod +x "$DEPLOY/.$f.tmp.$$" 2>/dev/null \
+        && mv -f "$DEPLOY/.$f.tmp.$$" "$DEPLOY/$f" 2>/dev/null \
+        || rm -f "$DEPLOY/.$f.tmp.$$" 2>/dev/null || true
+    fi
   done
 fi
-if [ ! -x /usr/local/bin/fastfetch ] && [ -x "$DEPLOY/bin/fastfetch" ]; then
-  cp "$DEPLOY/bin/fastfetch" /usr/local/bin/fastfetch && chmod +x /usr/local/bin/fastfetch
+# Runtime deps (fastfetch/Pillow/fonts) live in the deploy dir and
+# are auto-installed if missing; failure degrades -sysinfo/-x/-s
+# only, never blocks the daemon. Backoff inside install-deps.sh
+# keeps the 60s hook from hammering downloads.
+if [ -x "$DEPLOY/install-deps.sh" ]; then
+  "$DEPLOY/install-deps.sh" "$DEPLOY" || echo "WARN deps incomplete (see above)"
+elif [ -x "$REPO/deploy/install-deps.sh" ]; then
+  "$REPO/deploy/install-deps.sh" "$DEPLOY" || echo "WARN deps incomplete (see above)"
 fi
 
 REPAIRED=""

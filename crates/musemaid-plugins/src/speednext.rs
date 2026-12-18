@@ -1100,9 +1100,12 @@ down_mbps, up_mbps, ping, jitter = (float(x) for x in sys.argv[2:6])
 isp, as_info, external_ip, cc_code, timestamp = sys.argv[6:11]
 
 def _font(size, bold=False):
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    font_dir = os.environ.get("MUSEMAID_FONT_DIR", "")
     candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        os.path.join(font_dir, name) if font_dir else "",
+        os.path.expanduser(os.path.join("~/musemaid-deploy/fonts", name)),
+        "/usr/share/fonts/truetype/dejavu/" + name,
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
         if bold else "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     ]
