@@ -48,8 +48,10 @@
 //! defaults to English (the configured user language).
 
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COMMAND: &str = "s";
@@ -578,6 +580,84 @@ pub enum SpeedAction {
     },
 }
 
+/// A uniquely named temporary file, removed on drop unless
+/// ownership of the path is taken with [`TempFile::into_path`].
+struct TempFile {
+    path: PathBuf,
+}
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn into_path(self) -> PathBuf {
+        let path = self.path.clone();
+        std::mem::forget(self);
+        path
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Create a fresh `<stem>-<pid>-<time>-<counter>.<ext>` file in
+/// `dir` and return it with its open handle.
+///
+/// `create_new` (O_EXCL) is the point: the name is only a hint,
+/// and creation fails rather than following a pre-planted
+/// symlink or truncating a file another run/process already
+/// owns, so concurrent runs can never share, overwrite or
+/// delete one another's temp file. Mode 0600 on Unix keeps the
+/// file private even in a shared temp directory.
+fn create_unique_temp(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> std::io::Result<(TempFile, std::fs::File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = if ext.is_empty() {
+            format!("{stem}-{}-{nanos:x}-{n:x}", std::process::id())
+        } else {
+            format!("{stem}-{}-{nanos:x}-{n:x}.{ext}", std::process::id())
+        };
+        let path = dir.join(name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(file) => return Ok((TempFile { path }, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique temp file",
+    ))
+}
+
+/// Parent directory of `path`, or `.` for a bare file name
+/// (whose parent is the empty path).
+fn parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// `speedtest.json` default-server store (Python
 /// `get/save/remove_default_server`). Default path
 /// `~/musemaid/plugins/speedtest.json`, override
@@ -610,10 +690,25 @@ impl SpeedStore {
         parse_default_server_json(&content)
     }
     pub fn save(&self, server_id: Option<&str>) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Write a unique temp file in the same directory and
+        // rename it over the target: a concurrent `get` sees
+        // either the old or the new content, never a torn or
+        // truncated file, and concurrent saves cannot
+        // interleave (last rename wins).
+        let parent = parent_dir(&self.path);
+        std::fs::create_dir_all(&parent)?;
+        let (tmp, mut file) = create_unique_temp(&parent, ".speedtest", "tmp")?;
+        file.write_all(default_server_json(server_id).as_bytes())?;
+        drop(file);
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            // Keep the replaced file's permissions instead of
+            // silently tightening them to the temp file's 0600.
+            let _ = std::fs::set_permissions(tmp.path(), meta.permissions());
         }
-        std::fs::write(&self.path, default_server_json(server_id))
+        std::fs::rename(tmp.path(), &self.path)?;
+        let _ = tmp.into_path();
+        Ok(())
     }
     /// Python `remove_default_server` + `safe_remove`: missing
     /// file is not an error.
@@ -643,6 +738,12 @@ pub struct SpeedBackend {
     pub down_request_bytes: u64,
     pub up_payload_bytes: u64,
     pub run_timeout_secs: u64,
+    /// Template for the rendered-card path: each render writes
+    /// a uniquely named sibling (`<stem>-<unique>.<ext>`) and
+    /// returns that path, so concurrent runs (including a
+    /// timed-out run's orphaned thread) never overwrite or
+    /// delete one another's image. The caller owns the
+    /// returned file and deletes it after sending.
     pub result_image_path: PathBuf,
     pub proc_net_route: PathBuf,
     pub sys_net_dir: PathBuf,
@@ -794,21 +895,29 @@ impl SpeedBackend {
     }
 
     fn upload_phase(&self) -> (u64, f64) {
-        // Zero payload file, reused by every stream (Python
-        // `bytes(2_000_000)`).
-        let payload_path = std::env::temp_dir().join(format!(
-            "musemaid-speednext-up-{}-{}.bin",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        if std::fs::write(&payload_path, vec![0u8; self.up_payload_bytes as usize])
+        // Zero payload file, reused by every stream of this run
+        // (Python `bytes(2_000_000)`). Exclusively created with
+        // a unique name in the shared temp directory: a
+        // predictable name written with `fs::write` would follow
+        // a pre-planted symlink and truncate its target, and a
+        // colliding run could delete the file mid-upload. The
+        // guard removes it when this phase ends, on every path.
+        let (payload, mut file) = match create_unique_temp(
+            &std::env::temp_dir(),
+            "musemaid-speednext-up",
+            "bin",
+        ) {
+            Ok(pair) => pair,
+            Err(_) => return (0, 0.0),
+        };
+        if file
+            .write_all(&vec![0u8; self.up_payload_bytes as usize])
             .is_err()
         {
             return (0, 0.0);
         }
+        drop(file);
+        let payload_path = payload.path().to_path_buf();
         let stop = Instant::now() + Duration::from_secs_f64(self.up_seconds);
         let started = Instant::now();
         let counts: Vec<u64> = std::thread::scope(|scope| {
@@ -856,7 +965,7 @@ impl SpeedBackend {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or(0)).collect()
         });
-        let _ = std::fs::remove_file(&payload_path);
+        drop(payload);
         (counts.iter().sum(), started.elapsed().as_secs_f64())
     }
 
@@ -952,13 +1061,32 @@ impl SpeedBackend {
         external_ip: &str,
         timestamp: &str,
     ) -> Option<PathBuf> {
-        if let Some(parent) = self.result_image_path.parent() {
-            std::fs::create_dir_all(parent).ok()?;
-        }
+        // Render into a uniquely named sibling of
+        // `result_image_path`, reserved exclusively first.
+        // Writing the fixed path directly let concurrent runs
+        // overwrite each other's card (caption of one run,
+        // image of another), let one run's cleanup delete the
+        // other's image before it was sent, and let a stale
+        // card from an earlier run pass the existence check
+        // when the renderer produced nothing.
+        let parent = parent_dir(&self.result_image_path);
+        std::fs::create_dir_all(&parent).ok()?;
+        let stem = self
+            .result_image_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("speedtest_result");
+        let ext = self
+            .result_image_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png");
+        let (image, file) = create_unique_temp(&parent, stem, ext).ok()?;
+        drop(file);
         let out = Command::new(&self.python_bin)
             .arg("-c")
             .arg(RENDER_SCRIPT)
-            .arg(&self.result_image_path)
+            .arg(image.path())
             .args([
                 down_mbps.to_string(),
                 up_mbps.to_string(),
@@ -971,9 +1099,16 @@ impl SpeedBackend {
                 timestamp.to_string(),
             ])
             .output()
-            .ok()?;
-        (out.status.success() && self.result_image_path.exists())
-            .then(|| self.result_image_path.clone())
+            .ok();
+        // Success plus a non-empty file: the reserved file
+        // starts empty, so a renderer that exits 0 without
+        // writing yields `None`, never a stale card. On any
+        // failure the guard removes the partial file.
+        let rendered = matches!(&out, Some(out) if out.status.success())
+            && std::fs::metadata(image.path())
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false);
+        rendered.then(|| image.into_path())
     }
 
     /// Python `run_speedtest`: (caption, photo). Connect failure
@@ -1595,6 +1730,153 @@ mod tests {
         store.remove();
         assert_eq!(store.get(), None);
         store.remove(); // missing file is fine
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speednext_unique_temp_files_never_collide() {
+        let dir = test_dir("unique-temp");
+        // A pre-planted symlink must never be followed: creation
+        // is exclusive, so no run can be redirected onto a file
+        // it does not own.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("victim"), dir.join("planted")).unwrap();
+        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|t| {
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        (0..25)
+                            .map(|i| {
+                                let (tmp, mut file) =
+                                    create_unique_temp(dir, "probe", "bin").unwrap();
+                                file.write_all(format!("{t}-{i}").as_bytes()).unwrap();
+                                drop(file);
+                                tmp.into_path()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let unique: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "temp paths collided");
+        for path in &paths {
+            assert!(path.exists(), "{path:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600, "{path:?}");
+            }
+        }
+        assert!(!dir.join("victim").exists(), "symlink target was created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speednext_render_image_concurrent_runs_isolated() {
+        let dir = test_dir("render-race");
+        // Fake renderer: writes its down_mbps argument into the
+        // path it was given ($1=-c, $2=script, $3=path, $4=down),
+        // after a delay so the two renders overlap.
+        let renderer = dir.join("fake-render.sh");
+        std::fs::write(
+            &renderer,
+            "#!/bin/sh\nsleep 0.05\nprintf '%s' \"$4\" > \"$3\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&renderer, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let mut backend = fake_backend(&dir);
+        backend.python_bin = renderer;
+        // A stale card at the fixed template path must neither
+        // be returned nor touched.
+        std::fs::write(&backend.result_image_path, "stale").unwrap();
+        let ip = IpInfo::default();
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                backend.render_image(111.0, 1.0, 1.0, 1.0, &ip, "", "")
+            });
+            let b = scope.spawn(|| {
+                backend.render_image(222.0, 1.0, 1.0, 1.0, &ip, "", "")
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let a = a.expect("first render");
+        let b = b.expect("second render");
+        assert_ne!(a, b, "concurrent renders shared a path");
+        assert_ne!(a, backend.result_image_path);
+        assert_ne!(b, backend.result_image_path);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "111");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "222");
+        assert_eq!(
+            std::fs::read_to_string(&backend.result_image_path).unwrap(),
+            "stale"
+        );
+        // Renderer exits 0 but writes nothing: no stale card.
+        backend.python_bin = PathBuf::from("/bin/true");
+        assert_eq!(
+            backend.render_image(111.0, 1.0, 1.0, 1.0, &ip, "", ""),
+            None
+        );
+        // Renderer fails: partial file is cleaned up, only the
+        // two finished cards and the stale file remain.
+        backend.python_bin = PathBuf::from("/bin/false");
+        assert_eq!(
+            backend.render_image(111.0, 1.0, 1.0, 1.0, &ip, "", ""),
+            None
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("speedtest_result-"))
+            .collect();
+        assert_eq!(leftovers.len(), 2, "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speednext_store_concurrent_save_never_torn() {
+        let dir = test_dir("store-race");
+        let store = SpeedStore::new(dir.join("speedtest.json"));
+        store.save(Some("11111")).unwrap();
+        std::thread::scope(|scope| {
+            for id in ["11111", "22222"] {
+                let store = &store;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        store.save(Some(id)).unwrap();
+                    }
+                });
+            }
+            // Every read during the concurrent saves sees one
+            // whole value or the other, never a torn file.
+            for _ in 0..200 {
+                let got = store.get();
+                assert!(
+                    matches!(got.as_deref(), Some("11111") | Some("22222")),
+                    "{got:?}"
+                );
+            }
+        });
+        // No temp files leak from the atomic saves.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
