@@ -11,5 +11,5 @@ pub mod config;
 pub mod plugin;
 
 pub use command::{parse_any, parse_command, ParsedCommand};
-pub use config::{Config, ConfigError, ProxyConfig, ProxyKind};
+pub use config::{AutoChangeNameConfig, Config, ConfigError, ProxyConfig, ProxyKind};
 pub use plugin::{CommandContext, Plugin, PluginOutcome, Registry};

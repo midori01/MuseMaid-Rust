@@ -19,6 +19,7 @@ required-features = ["login"]
 [dependencies]
 musemaid-core = { path = "../musemaid-core" }
 musemaid-plugins = { path = "../musemaid-plugins" }
+serde_json.workspace = true
 musemaid-telegram = { path = "../musemaid-telegram", optional = true }
 # Hidden 2FA password prompt (no echo).
 rpassword = { version = "7", optional = true }

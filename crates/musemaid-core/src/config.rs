@@ -44,6 +44,37 @@ impl fmt::Debug for ProxyConfig {
     }
 }
 
+/// `[autochangename]` section: periodic profile rename with a
+/// time-of-day suffix (always last). Off unless `enabled` (or the
+/// `--autochangename` flag). `base_name` unset = extract from the
+/// current profile name on first run and persist it back here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoChangeNameConfig {
+    pub enabled: bool,
+    pub base_name: Option<String>,
+    /// Fixed offset (`+09:00`, `-05:30`) or IANA name
+    /// (`Asia/Tokyo`, DST-aware). Default `+09:00`.
+    pub timezone: String,
+    /// Time-suffix template; placeholders `{period}` `{hour}`
+    /// `{hour24}` `{minute}`/`{minu}` `{emoji}` `{base}`.
+    pub template: String,
+    /// Manual rename detected: pause one round and re-extract
+    /// the base instead of overwriting it a minute later.
+    pub pause_on_manual: bool,
+}
+
+impl Default for AutoChangeNameConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_name: None,
+            timezone: "+09:00".to_string(),
+            template: "{period}{hour}:{minute} {emoji}".to_string(),
+            pause_on_manual: true,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// Command prefix ("-" since the Python instance was deleted
@@ -67,6 +98,7 @@ pub struct Config {
     pub sum_public_max_n: u32,
     pub sum_public_cooldown_secs: u64,
     pub sum_public_user_cooldown_secs: u64,
+    pub autochangename: AutoChangeNameConfig,
 }
 
 impl Default for Config {
@@ -84,6 +116,7 @@ impl Default for Config {
             sum_public_max_n: 200,
             sum_public_cooldown_secs: 300,
             sum_public_user_cooldown_secs: 900,
+            autochangename: AutoChangeNameConfig::default(),
         }
     }
 }
@@ -101,6 +134,7 @@ impl fmt::Debug for Config {
             .field("proxy", &self.proxy)
             .field("sum_public_chat_ids", &self.sum_public_chat_ids)
             .field("sum_public_chat_titles", &self.sum_public_chat_titles)
+            .field("autochangename", &self.autochangename)
             .finish()
     }
 }
@@ -146,6 +180,16 @@ struct TomlConfig {
     sum_public_max_n: Option<u32>,
     sum_public_cooldown_secs: Option<u64>,
     sum_public_user_cooldown_secs: Option<u64>,
+    autochangename: Option<TomlAutoChangeName>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TomlAutoChangeName {
+    enabled: Option<bool>,
+    base_name: Option<String>,
+    timezone: Option<String>,
+    template: Option<String>,
+    pause_on_manual: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +244,17 @@ impl Config {
                 .sum_public_user_cooldown_secs
                 .unwrap_or(d.sum_public_user_cooldown_secs)
                 .min(86_400),
+            autochangename: {
+                let a = raw.autochangename.unwrap_or_default();
+                let ad = AutoChangeNameConfig::default();
+                AutoChangeNameConfig {
+                    enabled: a.enabled.unwrap_or(ad.enabled),
+                    base_name: non_empty(a.base_name),
+                    timezone: non_empty(a.timezone).unwrap_or(ad.timezone),
+                    template: non_empty(a.template).unwrap_or(ad.template),
+                    pause_on_manual: a.pause_on_manual.unwrap_or(ad.pause_on_manual),
+                }
+            },
         })
     }
 
@@ -342,6 +397,26 @@ mod tests {
         assert_eq!(c.sum_public_cooldown_secs, 300);
         let d = Config::default();
         assert!(d.sum_public_chat_ids.is_empty() && d.sum_public_chat_titles.is_empty());
+    }
+
+    #[test]
+    fn toml_autochangename() {
+        let c = Config::from_toml_str(
+            "[autochangename]\nenabled = true\nbase_name = \"ミドリ♪\"\ntimezone = \"Asia/Tokyo\"\npause_on_manual = false\n",
+        )
+        .unwrap();
+        assert!(c.autochangename.enabled);
+        assert_eq!(c.autochangename.base_name.as_deref(), Some("ミドリ♪"));
+        assert_eq!(c.autochangename.timezone, "Asia/Tokyo");
+        assert_eq!(
+            c.autochangename.template,
+            "{period}{hour}:{minute} {emoji}"
+        );
+        assert!(!c.autochangename.pause_on_manual);
+        let d = Config::default().autochangename;
+        assert!(!d.enabled && d.base_name.is_none());
+        assert_eq!(d.timezone, "+09:00");
+        assert!(d.pause_on_manual);
     }
 
     #[test]

@@ -27,3 +27,31 @@ api_hash = ""
 kind = "http"
 addr = "hatch-egress-proxy"
 port = 3128
+
+# Autochangename: background job that rewrites the account name
+# once a minute, keeping a rendered time suffix last. Uncomment
+# to configure; every key is optional and defaults as shown.
+# The --autochangename CLI flag still works and overrides
+# `enabled` (forces the job on even if enabled = false/absent);
+# the other keys below still apply.
+#
+# [autochangename]
+# enabled = false
+# # Name kept in front of the time suffix. When omitted, it is
+# # extracted from the current profile name (a trailing rendered
+# # time suffix is stripped).
+# base_name = "Example"
+# # Fixed offset ("+09:00", "-05:00") or IANA name
+# # ("Asia/Tokyo"). Independent of the top-level timezone.
+# timezone = "+09:00"
+# # Time suffix template. Placeholders: {period} (Japanese
+# # time-of-day), {hour} (12-hour, unpadded), {hour24}
+# # (24-hour, zero-padded), {minute} (zero-padded), {emoji}.
+# template = "{period}{hour}:{minute} {emoji}"
+# # On a manual rename, pause instead of overwriting it and
+# # re-extract the base name from the manually set name.
+# pause_on_manual = true
+#
+# The time suffix is always last: with no last_name on the
+# profile, first_name = "{base} {suffix}"; with a last_name,
+# first_name = base and last_name = suffix.

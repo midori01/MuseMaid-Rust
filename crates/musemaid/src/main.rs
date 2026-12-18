@@ -238,7 +238,7 @@ fn apply_env(config: &mut Config) {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&argv) {
+    let mut args = match parse_args(&argv) {
         Ok(Some(args)) => args,
         Ok(None) => {
             if argv.iter().any(|a| a == "--help" || a == "-h") {
@@ -258,6 +258,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if args.config.is_none() && source.ends_with(".toml") {
+        args.config = Some(PathBuf::from(&source));
+    }
     fill_string_typed_fields(&mut config, &source);
     apply_env(&mut config);
     // Prefix is `-` (Python instance on this VM was deleted
@@ -3675,7 +3678,87 @@ mod wiring {
     // autochangename background job (opt-in)
     // --------------------------------------------------------------
 
-    pub struct AutoChangeNameJob;
+    pub struct AutoChangeNameJob {
+        config: musemaid_core::AutoChangeNameConfig,
+        state_path: PathBuf,
+        config_path: Option<PathBuf>,
+    }
+
+    fn toml_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    /// Persist an extracted base_name back into the TOML config
+    /// ([autochangename] section), atomically, mode preserved-ish
+    /// (0600: the file holds credentials).
+    fn persist_base_to_config(path: &Path, base: &str) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let line = format!("base_name = \"{}\"", toml_escape(base));
+        let mut out: Vec<String> = Vec::new();
+        let mut in_section = false;
+        let mut done = false;
+        for l in text.lines() {
+            let t = l.trim();
+            if t.starts_with('[') {
+                if in_section && !done {
+                    out.push(line.clone());
+                    done = true;
+                }
+                in_section = t == "[autochangename]";
+            } else if in_section && t.starts_with("base_name") && !done {
+                out.push(line.clone());
+                done = true;
+                continue;
+            }
+            out.push(l.to_string());
+        }
+        if !done {
+            if in_section {
+                out.push(line);
+            } else {
+                out.push(String::new());
+                out.push("[autochangename]".to_string());
+                out.push(line);
+            }
+        }
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, out.join("\n") + "\n").is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &tmp,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            if std::fs::rename(&tmp, path).is_ok() {
+                eprintln!(
+                    "musemaid: autochangename: base_name persisted to {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    impl AutoChangeNameJob {
+        fn load_state(&self) -> autochangename::PersistedState {
+            std::fs::read_to_string(&self.state_path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        }
+
+        fn save_state(&self, state: &autochangename::PersistedState) {
+            if let Ok(text) = serde_json::to_string(state) {
+                let tmp = self.state_path.with_extension("json.tmp");
+                if std::fs::write(&tmp, text).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.state_path);
+                }
+            }
+        }
+    }
 
     impl BackgroundJob for AutoChangeNameJob {
         fn name(&self) -> &'static str {
@@ -3688,48 +3771,182 @@ mod wiring {
             shutdown: Arc<std::sync::atomic::AtomicBool>,
         ) -> BoxFuture<'a, ()> {
             Box::pin(async move {
+                let mut state = self.load_state();
+                let mut fail_streak: u32 = 0;
                 loop {
                     if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    let expected = autochangename::first_name_at(now_unix());
-                    let result = transport
-                        .client()
-                        .invoke(&tl::functions::account::UpdateProfile {
-                            first_name: Some(expected.clone()),
-                            last_name: None,
-                            about: None,
-                        })
-                        .await;
-                    match result {
-                        Ok(user) => {
-                            let actual = match &user {
-                                tl::enums::User::User(u) => {
-                                    u.first_name.clone().unwrap_or_default()
-                                }
-                                tl::enums::User::Empty(_) => String::new(),
-                            };
-                            match autochangename::verify_first_name(
-                                &expected, &actual,
+                    let mut sleep_secs =
+                        autochangename::seconds_until_next_minute(now_unix()) as u64 + 1;
+                    // Read current profile first: manual-rename
+                    // detection compares against what we last wrote.
+                    let me = transport.client().get_me().await;
+                    match me {
+                        Err(e) => {
+                            eprintln!(
+                                "musemaid: autochangename: get_me: {}",
+                                autochangename::format_failure_log(&e.to_string())
+                            );
+                            if let Some(wait) =
+                                autochangename::flood_wait_secs(&e.to_string())
+                            {
+                                sleep_secs = sleep_secs.max(wait + 5);
+                            }
+                        }
+                        Ok(me) => {
+                            let cur_first =
+                                me.first_name().unwrap_or_default().to_string();
+                            let cur_last = me
+                                .last_name()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .map(str::to_string);
+                            match autochangename::plan_round(
+                                &cur_first,
+                                cur_last.as_deref(),
+                                &state,
+                                self.config.base_name.as_deref(),
+                                self.config.pause_on_manual,
                             ) {
-                                Ok(()) => {
-                                    eprintln!("musemaid: autochangename: {actual}")
+                                autochangename::RoundPlan::PauseManual(e) => {
+                                    eprintln!(
+                                        "musemaid: autochangename: manual rename detected ({cur_first:?} / {cur_last:?}); pausing one round, new base {:?}",
+                                        e.base
+                                    );
+                                    state.base = Some(e.base.clone());
+                                    state.use_last = e.use_last;
+                                    state.last_first = Some(cur_first);
+                                    state.last_last = cur_last;
+                                    self.save_state(&state);
+                                    if self.config.base_name.is_none() {
+                                        if let Some(path) = &self.config_path {
+                                            persist_base_to_config(path, &e.base);
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    eprintln!("musemaid: autochangename: {e}")
+                                autochangename::RoundPlan::Rename {
+                                    base,
+                                    use_last,
+                                } => {
+                                    if base.trim().is_empty() {
+                                        eprintln!(
+                                            "musemaid: autochangename: empty base name; skipping (set [autochangename] base_name)"
+                                        );
+                                    } else {
+                                        match autochangename::wall_time(
+                                            &self.config.timezone,
+                                            now_unix(),
+                                        ) {
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "musemaid: autochangename: {e}; skipping"
+                                                );
+                                            }
+                                            Ok(t) => {
+                                                let suffix = autochangename::render_name_with_base(
+                                                    &self.config.template,
+                                                    &base,
+                                                    t.hour,
+                                                    t.minute,
+                                                );
+                                                let (first, last) =
+                                                    autochangename::compose(
+                                                        &base, use_last, &suffix,
+                                                    );
+                                                if first == cur_first
+                                                    && last == cur_last
+                                                {
+                                                    state.base =
+                                                        Some(base.clone());
+                                                    state.use_last = use_last;
+                                                    state.last_first =
+                                                        Some(first);
+                                                    state.last_last = last;
+                                                    self.save_state(&state);
+                                                    fail_streak = 0;
+                                                } else {
+                                                    let result = transport
+                                                        .client()
+                                                        .invoke(&tl::functions::account::UpdateProfile {
+                                                            first_name: Some(first.clone()),
+                                                            // Some("") clears
+                                                            // last_name so the
+                                                            // suffix stays last.
+                                                            last_name: Some(last.clone().unwrap_or_default()),
+                                                            about: None,
+                                                        })
+                                                        .await;
+                                                    match result {
+                                                        Ok(user) => {
+                                                            let (actual_first, actual_last) =
+                                                                match &user {
+                                                                    tl::enums::User::User(u) => (
+                                                                        u.first_name.clone().unwrap_or_default(),
+                                                                        u.last_name.clone().filter(|l| !l.trim().is_empty()),
+                                                                    ),
+                                                                    tl::enums::User::Empty(_) => (String::new(), None),
+                                                                };
+                                                            if actual_first == first
+                                                                && actual_last == last
+                                                            {
+                                                                eprintln!(
+                                                                    "musemaid: autochangename: {actual_first} / {actual_last:?}"
+                                                                );
+                                                                let extracted = self.config.base_name.is_none()
+                                                                    && state.base.as_deref() != Some(base.as_str());
+                                                                state.base = Some(base.clone());
+                                                                state.use_last = use_last;
+                                                                state.last_first = Some(actual_first);
+                                                                state.last_last = actual_last;
+                                                                self.save_state(&state);
+                                                                if extracted {
+                                                                    if let Some(path) = &self.config_path {
+                                                                        persist_base_to_config(path, &base);
+                                                                    }
+                                                                }
+                                                                fail_streak = 0;
+                                                            } else {
+                                                                eprintln!(
+                                                                    "musemaid: autochangename: {} (expected {first:?}/{last:?}, got {actual_first:?}/{actual_last:?})",
+                                                                    autochangename::VERIFY_FAILED_TEXT
+                                                                );
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            eprintln!(
+                                                                "musemaid: autochangename: {}",
+                                                                autochangename::format_failure_log(&e.to_string())
+                                                            );
+                                                            if let Some(wait) = autochangename::flood_wait_secs(&e.to_string()) {
+                                                                sleep_secs = sleep_secs.max(wait + 5);
+                                                            } else {
+                                                                fail_streak += 1;
+                                                                let backoff = 60u64
+                                                                    .saturating_mul(1 << fail_streak.min(4))
+                                                                    .min(900);
+                                                                sleep_secs = sleep_secs.max(backoff);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "musemaid: autochangename: {}",
-                                autochangename::format_failure_log(&e.to_string())
-                            );
-                        }
                     }
-                    let wait =
-                        autochangename::seconds_until_next_minute(now_unix());
-                    tokio::time::sleep(Duration::from_secs(wait as u64 + 1)).await;
+                    // Chunked sleep so shutdown stays responsive
+                    // even during a long FloodWait backoff.
+                    let mut remaining = sleep_secs;
+                    while remaining > 0
+                        && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let step = remaining.min(5);
+                        tokio::time::sleep(Duration::from_secs(step)).await;
+                        remaining -= step;
+                    }
                 }
             })
         }
@@ -3749,7 +3966,7 @@ mod wiring {
             state_path.display()
         ));
         let state: Shared = Arc::new(Mutex::new(SharedState::load(
-            state_path,
+            state_path.clone(),
             &config.language,
         )));
         let started = Instant::now();
@@ -3773,6 +3990,7 @@ mod wiring {
             .clone()
             .or_else(|| std::env::var_os("MUSEMAID_SESSION").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SESSION));
+        let autochangename_config = config.autochangename.clone();
         let mut options = RuntimeOptions::new(config);
         options.restart_state_path = Some(restart_state_path);
         options.restart_en = state.lock().unwrap().is_en();
@@ -3820,8 +4038,18 @@ mod wiring {
                 }
             });
         let mut jobs: Vec<Arc<dyn BackgroundJob>> = Vec::new();
-        if args.autochangename {
-            jobs.push(Arc::new(AutoChangeNameJob));
+        if args.autochangename || autochangename_config.enabled {
+            jobs.push(Arc::new(AutoChangeNameJob {
+                config: autochangename_config,
+                state_path: PathBuf::from(format!(
+                    "{}.autochangename.json",
+                    state_path.display()
+                )),
+                config_path: args
+                    .config
+                    .clone()
+                    .filter(|p| p.extension().is_some_and(|e| e == "toml")),
+            }));
         }
 
         match musemaid_telegram::run_runtime_blocking(

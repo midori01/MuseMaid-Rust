@@ -18,8 +18,8 @@ Grab the tarball for your architecture from
 `musemaid` + `login` binaries):
 
 ```sh
-tar xzf musemaid-rust-v0.1.7-linux-x86_64.tar.gz
-cd musemaid-rust-v0.1.7-linux-x86_64
+tar xzf musemaid-rust-v0.1.8-linux-x86_64.tar.gz
+cd musemaid-rust-v0.1.8-linux-x86_64
 cp config.example.toml musemaid.toml   # fill in api_id / api_hash
 ./login --config musemaid.toml         # QR scan or phone + 2FA
 ./musemaid --run --config musemaid.toml
@@ -127,6 +127,48 @@ trigger and fetches history, the bot only posts). Public
 requests are capped (`sum_public_max_n`,
 default 200), one at a time, with global/per-user cooldowns
 (default 300s/900s); excess requests are dropped silently.
+
+## `autochangename`
+
+A background job (not a command) that rewrites the account name
+once a minute so it always ends with a rendered time suffix.
+Configure it in `musemaid.toml`; every key is optional:
+
+```toml
+[autochangename]
+enabled = false          # default; see the CLI flag below
+# base_name = "Example"  # default: extracted from the current
+                         # profile name, trailing time suffix stripped
+timezone = "+09:00"      # default; fixed offset ("+09:00", "-05:00")
+                         # or IANA name ("Asia/Tokyo"); independent
+                         # of the top-level timezone
+template = "{period}{hour}:{minute} {emoji}"   # default suffix
+pause_on_manual = true   # default; see below
+```
+
+Template placeholders: `{period}` (Japanese time-of-day, e.g.
+`昼前`), `{hour}` (12-hour, unpadded), `{hour24}` (24-hour,
+zero-padded), `{minute}` (zero-padded), `{emoji}` (per-hour
+status emoji).
+
+The time suffix is always last, in whichever field is last:
+
+- No `last_name` on the profile:
+  `first_name = "{base} {suffix}"`, `last_name` stays empty.
+- With a `last_name` on the profile:
+  `first_name = base`, `last_name = suffix` (the suffix
+  occupies the `last_name` field).
+
+With `pause_on_manual = true` (the default), a manual rename is
+not fought: the job pauses instead of overwriting the manually
+set name, and the base name is re-extracted from that name
+(stripping a trailing rendered time suffix when present).
+
+The `--autochangename` CLI flag still works as an enable
+override: passing it forces the job on even when
+`enabled = false` or the whole section is absent. It only
+overrides `enabled`; `base_name` / `timezone` / `template` /
+`pause_on_manual` from the config still apply.
 
 ## Acknowledgments
 

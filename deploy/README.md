@@ -47,6 +47,23 @@ addr `hatch-egress-proxy` port 3128 (VM egress is HTTP CONNECT; the
 binary bridges SOCKS5->HTTP CONNECT for grammers). See
 `musemaid.toml.example`.
 
+Autochangename (per-minute account rename, time suffix always
+last) is configured under `[autochangename]` in the same file:
+`enabled` (default `false`), `base_name` (default: extracted from
+the current profile name), `timezone` (default `"+09:00"`; fixed
+offset or IANA name such as `"Asia/Tokyo"`), `template` (default
+`"{period}{hour}:{minute} {emoji}"`), and `pause_on_manual`
+(default `true`: a manual rename pauses the job instead of being
+overwritten, and the base name is re-extracted from the manually
+set name). Layout: no `last_name` on the profile means
+`first_name = "{base} {suffix}"`; with a `last_name`,
+`first_name = base` and `last_name = suffix`. The deploy unit
+passes `--autochangename`, which still works as an enable
+override — it forces the job on even if `enabled = false` or the
+section is absent, while the other `[autochangename]` keys still
+apply — so in this deployment the job runs unless the flag is
+removed from the unit.
+
 ```sh
 cd ~/musemaid-deploy
 ./bin/login --config ./musemaid.toml --session ./data/musemaid.session
