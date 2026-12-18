@@ -78,6 +78,12 @@ pub const PARAMETERS: &str = "[username/uid] [随意内容]";
 
 /// `git_source` — built-in templates 1..=6 are fetched from here.
 pub const GIT_SOURCE: &str = "https://repo.lvlv.lv/";
+/// Default remote template subscription, so a fresh install can
+/// use remote templates (e.g. `gnn`) out of the box: the config
+/// is fetched on first use and only the needed template files
+/// are downloaded. `-x /delete` opts out (empty-string tombstone
+/// in the kv store); `-x /<url>` overrides the subscription.
+pub const DEFAULT_REMOTE_CONFIG_URL: &str = "https://repo.lvlv.lv/eat/config.json";
 pub const CONFIG_FILE_REMOTE_URL_KEY: &str = "eat.configFileRemoteUrl";
 pub const DEFAULT_CONFIG_KEY: &str = "eat.default-config";
 /// Long side of the finished sticker (`eat_it` rescales to 512).
@@ -1261,6 +1267,62 @@ impl EatBackend {
         Ok(config)
     }
 
+    /// Effective subscription URL: explicit subscription, else
+    /// the default; `None` only after `-x /delete` (tombstone).
+    fn remote_url(kv: &dyn EatKvStore) -> Option<String> {
+        match kv.get(CONFIG_FILE_REMOTE_URL_KEY) {
+            Some(url) if url.is_empty() => None,
+            Some(url) => Some(url),
+            None => Some(DEFAULT_REMOTE_CONFIG_URL.to_string()),
+        }
+    }
+
+    /// Fetch the remote config on first use (fresh install).
+    /// Returns true when a config file is present afterwards.
+    fn ensure_remote_config(&self, kv: &mut dyn EatKvStore) -> bool {
+        if self.config_path().exists() {
+            return true;
+        }
+        let Some(url) = Self::remote_url(kv) else {
+            return false;
+        };
+        if self.download_url_to(&url, &self.config_path()).is_err() {
+            return false;
+        }
+        if kv.get(CONFIG_FILE_REMOTE_URL_KEY).is_none() {
+            kv.set(CONFIG_FILE_REMOTE_URL_KEY, &url);
+        }
+        true
+    }
+
+    /// Parse the local config without downloading templates.
+    fn parse_local_config(&self) -> Result<EatConfig, String> {
+        let content =
+            std::fs::read_to_string(self.config_path()).map_err(|e| e.to_string())?;
+        EatConfig::from_remote_json(&content)
+    }
+
+    /// Download only the eat/mask files for `template` (and its
+    /// chained second template) that are still missing.
+    fn ensure_template_files(&self, config: &EatConfig, template: &TemplateId) {
+        let mut ids = vec![template.as_str()];
+        if let Some((_, pos)) = config.positions.iter().find(|(k, _)| *k == ids[0]) {
+            if let Some(next) = &pos.next {
+                ids.push(next.clone());
+            }
+        }
+        for url in &config.need_download {
+            if !ids.contains(&template_id_from_url(url)) {
+                continue;
+            }
+            let file_name = url.rsplit('/').next().unwrap_or(url);
+            let path = self.eat_dir.join(file_name);
+            if !path.exists() {
+                let _ = self.download_url_to(url, &path);
+            }
+        }
+    }
+
     /// Python `downloadFileByIds`: re-download only the named
     /// templates from the config's download list. `Err` carries
     /// the user-visible failure message.
@@ -1419,7 +1481,10 @@ impl EatBackend {
                 EatOutcome::Edit(msg_cleared_default_text(en).to_string())
             }
             EatAction::DeleteRemote => {
-                kv.delete(CONFIG_FILE_REMOTE_URL_KEY);
+                // Tombstone: opt out of the default subscription
+                // instead of re-fetching it on next use.
+                kv.set(CONFIG_FILE_REMOTE_URL_KEY, "");
+                let _ = std::fs::remove_file(self.config_path());
                 EatOutcome::Edit(msg_cleared_remote_url_text(en).to_string())
             }
             EatAction::SubscribeRemote(url) => {
@@ -1433,9 +1498,7 @@ impl EatBackend {
                 }
             }
             EatAction::UpdateRemote => {
-                // Python updateConfig: no subscription still
-                // reports success (returns 0).
-                if let Some(url) = kv.get(CONFIG_FILE_REMOTE_URL_KEY) {
+                if let Some(url) = Self::remote_url(kv) {
                     if self.download_url_to(&url, &self.config_path()).is_err()
                         || self.load_config(true, en).is_err()
                     {
@@ -1445,7 +1508,7 @@ impl EatBackend {
                 EatOutcome::Edit(msg_update_remote_ok_text(en).to_string())
             }
             EatAction::UpdateTemplates(ids) => {
-                let Some(url) = kv.get(CONFIG_FILE_REMOTE_URL_KEY) else {
+                let Some(url) = Self::remote_url(kv) else {
                     return EatOutcome::Edit(msg_no_remote_sub_text(en).to_string());
                 };
                 if self.download_url_to(&url, &self.config_path()).is_err() {
@@ -1460,8 +1523,8 @@ impl EatBackend {
                 }
             }
             EatAction::ListTemplates => {
-                if self.config_path().exists() {
-                    match self.load_config(false, en) {
+                if self.ensure_remote_config(kv) {
+                    match self.parse_local_config() {
                         Ok(config) => EatOutcome::Edit(config.template_list(en)),
                         Err(_) => EatOutcome::Edit(err_load_config_text(en).to_string()),
                     }
@@ -1489,8 +1552,8 @@ impl EatBackend {
                     default_config.as_deref(),
                     self.random_roll(),
                 );
-                let config = if self.config_path().exists() {
-                    match self.load_config(false, en) {
+                let config = if self.ensure_remote_config(kv) {
+                    match self.parse_local_config() {
                         Ok(c) => c,
                         Err(_) => {
                             return EatOutcome::Edit(
@@ -1501,6 +1564,7 @@ impl EatBackend {
                 } else {
                     EatConfig::builtin()
                 };
+                self.ensure_template_files(&config, &template);
                 let progress = generating_message(&config.notifies, &template, en);
                 match self.composite(&config, &template, rotate, photo, sender_photo, en) {
                     Ok(outcome) => {
@@ -2066,21 +2130,24 @@ mod tests {
         );
         assert_eq!(kv.get(DEFAULT_CONFIG_KEY), None);
 
-        // List without remote config: builtins.
+        // Fresh install: listing auto-fetches the default
+        // subscription config, remote templates included.
+        match backend.execute(&params(&["!"]), &mut kv, None, None, None, false) {
+            EatOutcome::Edit(text) => {
+                assert!(text.contains("tui"), "{text}");
+                assert!(!text.contains("jm1"), "{text}");
+            }
+            other => panic!("expected Edit, got {other:?}"),
+        }
         assert_eq!(
-            backend.execute(&params(&["!"]), &mut kv, None, None, None, false),
-            EatOutcome::Edit("目前已有的模版列表如下：\n1，2，3，4，5，6".into())
+            kv.get(CONFIG_FILE_REMOTE_URL_KEY).as_deref(),
+            Some(DEFAULT_REMOTE_CONFIG_URL)
         );
 
-        // Update with no subscription still reports success (Python quirk).
+        // Update works against the default subscription.
         assert_eq!(
             backend.execute(&params(&["/"]), &mut kv, None, None, None, false),
             EatOutcome::Edit(MSG_UPDATE_REMOTE_OK.into())
-        );
-        // Update templates with no subscription refuses.
-        assert_eq!(
-            backend.execute(&params(&["/qv"]), &mut kv, None, None, None, false),
-            EatOutcome::Edit(MSG_NO_REMOTE_SUB.into())
         );
 
         // Subscribe: downloads config + needDownload templates.
@@ -2123,7 +2190,13 @@ mod tests {
             backend.execute(&params(&["/delete"]), &mut kv, None, None, None, false),
             EatOutcome::Edit(MSG_CLEARED_REMOTE_URL.into())
         );
-        assert_eq!(kv.get(CONFIG_FILE_REMOTE_URL_KEY), None);
+        // Tombstone: opted out, default is not re-fetched.
+        assert_eq!(kv.get(CONFIG_FILE_REMOTE_URL_KEY).as_deref(), Some(""));
+        assert!(!dir.join("config.json").exists());
+        assert_eq!(
+            backend.execute(&params(&["/qv"]), &mut kv, None, None, None, false),
+            EatOutcome::Edit(MSG_NO_REMOTE_SUB.into())
+        );
 
         // Generate without a photo file: invisible-avatar error.
         assert_eq!(
@@ -2371,12 +2444,13 @@ mod tests {
         );
         assert_eq!(
             backend.execute(&params(&["!"]), &mut kv, None, None, None, true),
-            EatOutcome::Edit("Available templates:\n1, 2, 3, 4, 5, 6".into())
+            EatOutcome::Edit("Available templates:\n1, 2, 3, 4, 5, 6, tui, jm".into())
         );
-        assert_eq!(
-            backend.execute(&params(&["/qv"]), &mut kv, None, None, None, true),
-            EatOutcome::Edit(msg_no_remote_sub_text(true).into())
-        );
+        // Default subscription: named-template update works.
+        match backend.execute(&params(&["/qv"]), &mut kv, None, None, None, true) {
+            EatOutcome::Edit(text) => assert!(text.contains("qv"), "{text}"),
+            other => panic!("expected Edit, got {other:?}"),
+        }
         assert_eq!(
             backend.execute(&params(&["1"]), &mut kv, None, None, None, true),
             EatOutcome::Edit(err_photo_invisible_text(true).into())
