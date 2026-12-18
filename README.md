@@ -18,8 +18,8 @@ Grab the tarball for your architecture from
 `musemaid` + `login` binaries):
 
 ```sh
-tar xzf musemaid-rust-v0.1.6-linux-x86_64.tar.gz
-cd musemaid-rust-v0.1.6-linux-x86_64
+tar xzf musemaid-rust-v0.1.7-linux-x86_64.tar.gz
+cd musemaid-rust-v0.1.7-linux-x86_64
 cp config.example.toml musemaid.toml   # fill in api_id / api_hash
 ./login --config musemaid.toml         # QR scan or phone + 2FA
 ./musemaid --run --config musemaid.toml

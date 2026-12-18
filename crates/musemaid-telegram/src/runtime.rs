@@ -414,6 +414,19 @@ pub fn restart_complete_text(original: &str) -> String {
 }
 
 pub fn restart_complete_text_lang(original: &str, en: bool) -> String {
+    // `-update` edits its message to "Updated to vX. Restarting…"
+    // before exiting; the final confirmation replaces the
+    // in-progress suffix instead of appending below it, so the
+    // message does not read as still restarting forever.
+    for suffix in ["Restarting…", "Restarting..."] {
+        if let Some(head) = original.trim_end().strip_suffix(suffix) {
+            return format!(
+                "{}{}",
+                head,
+                if en { "Restart complete." } else { "重启完成。" }
+            );
+        }
+    }
     if en {
         format!("{original}\n\n> MuseMaid-Rust has been restarted.")
     } else {
@@ -443,6 +456,18 @@ pub fn take_restart_pending(path: &std::path::Path) -> Option<RestartPending> {
     let raw = std::fs::read_to_string(path).ok()?;
     let _ = std::fs::remove_file(path);
     RestartPending::parse(&raw)
+}
+
+/// Read the pending record without deleting it. Startup keeps
+/// the record until the completion edit actually succeeds, so a
+/// transient Telegram failure right after restart does not lose
+/// the final confirmation.
+pub fn read_restart_pending(
+    path: &std::path::Path,
+) -> Option<(String, RestartPending)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pending = RestartPending::parse(&raw)?;
+    Some((raw, pending))
 }
 
 /// A command handler. Receives the invocation plus a [`Transport`]
@@ -1045,10 +1070,13 @@ pub async fn execute_actions(
                         .await
                         .map(|sent| last_sent = sent.or(last_sent))
                 }
-                Action::EditMode { text, parse_mode, link_preview } => transport
-                    .edit_or_reply(inv, &text, parse_mode, link_preview)
-                    .await
-                    .map(|sent| last_sent = sent.or(last_sent)),
+                Action::EditMode { text, parse_mode, link_preview } => {
+                    last_edit_text = Some(text.clone());
+                    transport
+                        .edit_or_reply(inv, &text, parse_mode, link_preview)
+                        .await
+                        .map(|sent| last_sent = sent.or(last_sent))
+                }
                 Action::EditEntities { text, entities } => {
                     let input = InputMessage::new().text(&text).fmt_entities(entities);
                     if inv.is_self {
@@ -1636,6 +1664,17 @@ async fn run_loop(
         .with_restart_state_path(options.restart_state_path.clone())
         .with_restart_en(options.restart_en);
 
+    // Consume a pending `-restart`/`-update` completion edit
+    // left by the previous process. Spawned so a slow edit (or
+    // its retries) never gates the update loop.
+    if let Some(path) = &options.restart_state_path {
+        tokio::spawn(consume_restart_pending(
+            client.clone(),
+            Arc::clone(session),
+            path.clone(),
+        ));
+    }
+
     // Public -sum policy is shared with the dialog warm-up
     // task: pinned chat_ids admit immediately, title resolution
     // updates the policy when warm-up finishes.
@@ -1900,10 +1939,11 @@ async fn complete_restart_edit(
     client: &Client,
     session: &Arc<SqliteSession>,
     pending: &RestartPending,
-) {
+) -> bool {
     let Some(peer_id) = PeerId::from_bot_api_dialog_id(pending.chat_id) else {
         eprintln!("musemaid: restart pending: bad chat id {}", pending.chat_id);
-        return;
+        // Unactionable record: report done so it is cleared.
+        return true;
     };
     let peer = {
         use grammers_session::Session as _;
@@ -1933,12 +1973,60 @@ async fn complete_restart_edit(
         .edit_message(peer, pending.message_id, markdown_input(&text))
         .await
     {
-        Ok(()) => eprintln!(
-            "musemaid: restart complete edit done (chat {} msg {})",
-            pending.chat_id, pending.message_id
-        ),
-        Err(e) => eprintln!("musemaid: restart complete edit failed: {e}"),
+        Ok(()) => {
+            eprintln!(
+                "musemaid: restart complete edit done (chat {} msg {})",
+                pending.chat_id, pending.message_id
+            );
+            true
+        }
+        Err(e) => {
+            // MESSAGE_NOT_MODIFIED means the final text is
+            // already there (e.g. a previous attempt landed but
+            // its response was lost); treat as done.
+            if e.to_string().contains("MESSAGE_NOT_MODIFIED") {
+                return true;
+            }
+            eprintln!("musemaid: restart complete edit failed: {e}");
+            false
+        }
     }
+}
+
+/// Startup consumer for the pending restart/update completion
+/// edit. This must run on every startup: writing the pending
+/// record before exit is only half the flow. Retries with
+/// backoff (peer cache may still be warming) and deletes the
+/// record only after the edit succeeds, and only if the file
+/// still holds the same record (a newer restart may have
+/// replaced it meanwhile).
+async fn consume_restart_pending(
+    client: Client,
+    session: Arc<SqliteSession>,
+    path: PathBuf,
+) {
+    let Some((raw, pending)) = read_restart_pending(&path) else {
+        return;
+    };
+    eprintln!(
+        "musemaid: restart pending edit found (chat {} msg {})",
+        pending.chat_id, pending.message_id
+    );
+    for delay_secs in [0u64, 2, 5, 10, 15, 30, 30, 30] {
+        if delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
+        if complete_restart_edit(&client, &session, &pending).await {
+            if std::fs::read_to_string(&path).is_ok_and(|cur| cur == raw) {
+                let _ = std::fs::remove_file(&path);
+            }
+            return;
+        }
+    }
+    eprintln!(
+        "musemaid: restart complete edit still failing; keeping {} for next startup",
+        path.display()
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2974,6 +3062,17 @@ mod tests {
         assert_eq!(
             restart_complete_text("MuseMaid-Rust 重新启动。"),
             "MuseMaid-Rust 重新启动。\n\n> MuseMaid-Rust 重启完成。"
+        );
+        // `-update` final confirmation replaces the in-progress
+        // suffix; old-format pending records (written by the
+        // pre-fix binary) parse and complete the same way.
+        let update_pending = RestartPending::parse(
+            "-1001579547146 583775 en\nUpdated to v0.1.6. Restarting…",
+        )
+        .unwrap();
+        assert_eq!(
+            restart_complete_text_lang(&update_pending.text, update_pending.en),
+            "Updated to v0.1.6. Restart complete."
         );
     }
 
