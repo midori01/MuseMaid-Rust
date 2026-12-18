@@ -297,6 +297,10 @@ pub enum Action {
         chat_id: i64,
         text: String,
         reply_to_message_id: Option<i32>,
+        /// Forum topic / message thread to send into (Python
+        /// `message_thread_id`); `None` or `Some(1)` (General)
+        /// sends as a plain supergroup message.
+        message_thread_id: Option<i32>,
     },
     /// Delete the command message (no-op for sudo commands).
     DeleteCommand,
@@ -334,6 +338,8 @@ pub enum Action {
         from_chat_id: i64,
         message_id: i32,
         to_chat_id: i64,
+        /// Forum topic to forward into (`top_msg_id`).
+        message_thread_id: Option<i32>,
     },
     ForwardToLog {
         message_id: i32,
@@ -343,6 +349,8 @@ pub enum Action {
         from_chat_id: i64,
         message_id: i32,
         to_chat_id: i64,
+        /// Forum topic to copy into.
+        message_thread_id: Option<i32>,
     },
     /// `log(text)` to the configured log chat; no-op when unset.
     Log(String),
@@ -938,6 +946,110 @@ impl Transport {
         Ok(sent.id())
     }
 
+    /// `send_text` into a forum topic / message thread (Python
+    /// `send_message(..., message_thread_id=…)`; prune notify).
+    /// Sending into a topic is a reply to the topic root, and
+    /// replying within one additionally needs `top_msg_id` —
+    /// grammers' `InputMessage::reply_to` cannot express the
+    /// latter, so that combination goes through raw TL.
+    pub async fn send_text_in_thread(
+        &self,
+        peer: PeerRef,
+        text: &str,
+        reply_to: Option<i32>,
+        message_thread_id: Option<i32>,
+    ) -> Result<i32, String> {
+        let thread = message_thread_id.filter(|id| *id != 1);
+        match (reply_to, thread) {
+            (Some(reply), Some(topic)) if reply != topic => {
+                let (plain, entities) = parse_markdown(text);
+                let random_id = generate_random_id();
+                let updates = self
+                    .client
+                    .invoke(&tl::functions::messages::SendMessage {
+                        no_webpage: true,
+                        silent: false,
+                        background: false,
+                        clear_draft: false,
+                        noforwards: false,
+                        update_stickersets_order: false,
+                        invert_media: false,
+                        allow_paid_floodskip: false,
+                        peer: peer.into(),
+                        reply_to: input_reply_to(reply_to, message_thread_id),
+                        message: plain,
+                        random_id,
+                        reply_markup: None,
+                        entities: (!entities.is_empty()).then_some(entities),
+                        schedule_date: None,
+                        schedule_repeat_period: None,
+                        send_as: None,
+                        quick_reply_shortcut: None,
+                        effect: None,
+                        allow_paid_stars: None,
+                        suggested_post: None,
+                        rich_message: None,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sent_message_id(&updates, random_id)
+                    .ok_or_else(|| "sent message id not in updates".to_string())
+            }
+            // No explicit reply: replying to the topic root is
+            // how a message lands in the topic. General (1) and
+            // no thread send as a plain supergroup message.
+            _ => self.send_text(peer, text, reply_to.or(thread)).await,
+        }
+    }
+
+    /// Forward one message, into a forum topic when given
+    /// (Python `forward(..., message_thread_id=…)`; grammers'
+    /// `forward_messages` always sends `top_msg_id: None`).
+    pub async fn forward_in_thread(
+        &self,
+        to: PeerRef,
+        message_id: i32,
+        from: PeerRef,
+        message_thread_id: Option<i32>,
+    ) -> Result<(), String> {
+        let Some(topic) = message_thread_id.filter(|id| *id != 1) else {
+            return self
+                .client
+                .forward_messages(to, &[message_id], from)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        };
+        self.client
+            .invoke(&tl::functions::messages::ForwardMessages {
+                silent: false,
+                background: false,
+                with_my_score: false,
+                drop_author: false,
+                drop_media_captions: false,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_ephemeral: false,
+                from_peer: from.into(),
+                id: vec![message_id],
+                random_id: vec![generate_random_id()],
+                to_peer: to.into(),
+                top_msg_id: Some(topic),
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn delete(&self, peer: PeerRef, ids: &[i32]) -> Result<(), String> {
         if ids.is_empty() {
             return Ok(());
@@ -1118,7 +1230,12 @@ pub async fn execute_actions(
                     .send_text(inv.chat_peer, &text, Some(inv.message_id))
                     .await
                     .map(|id| last_sent = Some(id)),
-                Action::Send { chat_id, text, reply_to_message_id } => {
+                Action::Send {
+                    chat_id,
+                    text,
+                    reply_to_message_id,
+                    message_thread_id,
+                } => {
                     let peer = if chat_id == inv.chat_id {
                         inv.chat_peer
                     } else {
@@ -1128,7 +1245,12 @@ pub async fn execute_actions(
                             .ok_or_else(|| format!("unknown chat {chat_id}"))?
                     };
                     transport
-                        .send_text(peer, &text, reply_to_message_id)
+                        .send_text_in_thread(
+                            peer,
+                            &text,
+                            reply_to_message_id,
+                            message_thread_id,
+                        )
                         .await
                         .map(|id| last_sent = Some(id))
                 }
@@ -1199,7 +1321,12 @@ pub async fn execute_actions(
                         .send_inline_result(&bot_username, &query, inv.chat_peer, 5)
                         .await
                 }
-                Action::Forward { from_chat_id, message_id, to_chat_id } => {
+                Action::Forward {
+                    from_chat_id,
+                    message_id,
+                    to_chat_id,
+                    message_thread_id,
+                } => {
                     let from = if from_chat_id == inv.chat_id {
                         inv.chat_peer
                     } else {
@@ -1217,11 +1344,8 @@ pub async fn execute_actions(
                             .ok_or_else(|| format!("unknown chat {to_chat_id}"))?
                     };
                     transport
-                        .client
-                        .forward_messages(to, &[message_id], from)
+                        .forward_in_thread(to, message_id, from, message_thread_id)
                         .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
                 }
                 Action::ForwardToLog { message_id } => {
                     match transport.log_chat {
@@ -1234,7 +1358,12 @@ pub async fn execute_actions(
                         None => Ok(()),
                     }
                 }
-                Action::Copy { from_chat_id, message_id, to_chat_id } => {
+                Action::Copy {
+                    from_chat_id,
+                    message_id,
+                    to_chat_id,
+                    message_thread_id,
+                } => {
                     let from = if from_chat_id == inv.chat_id {
                         inv.chat_peer
                     } else {
@@ -1268,6 +1397,11 @@ pub async fn execute_actions(
                     if let Some(entities) = msg.fmt_entities() {
                         input = input.fmt_entities(entities.clone());
                     }
+                    // Into a topic by replying to its root
+                    // (General topic 1 sends plain).
+                    let input = input.reply_to(
+                        message_thread_id.filter(|id| *id != 1),
+                    );
                     let sent = transport
                         .client
                         .send_message(to, input)
@@ -2241,7 +2375,7 @@ async fn dispatch(
             ),
             None => (None, None, None, false, None),
         };
-    let reply = match message.reply_to_message_id() {
+    let reply = match reply_to_message_id_of(message) {
         Some(_) => match transport.client.get_reply_to_message(message).await {
             Ok(Some(reply_msg)) => Some(reply_snapshot(&reply_msg).await),
             Ok(None) => None,
@@ -2271,7 +2405,7 @@ async fn dispatch(
         via_sudo,
         public_sum,
         self_id,
-        reply_to_message_id: message.reply_to_message_id(),
+        reply_to_message_id: reply_to_message_id_of(message),
         reply,
         thread_id: thread_id_of(message),
         prefix: command.prefix.clone(),
@@ -2318,7 +2452,136 @@ fn chat_facts(peer: Option<&Peer>) -> (ChatKind, Option<String>, Option<String>)
 
 fn thread_id_of(message: &Message) -> Option<i32> {
     match message.reply_header() {
-        Some(tl::enums::MessageReplyHeader::Header(header)) => header.reply_to_top_id,
+        Some(tl::enums::MessageReplyHeader::Header(header)) => thread_id_from_header(
+            header.forum_topic,
+            header.reply_to_msg_id,
+            header.reply_to_top_id,
+        ),
+        _ => None,
+    }
+}
+
+/// Forum topic / thread id from a reply header. Topic messages
+/// normally carry `reply_to_top_id`; a top-level topic message
+/// may only carry `forum_topic` with `reply_to_msg_id` set to
+/// the topic root, so fall back to that (Telegram Desktop's
+/// TopicRootFromMessage does the same). General-topic messages
+/// carry neither and stay `None`.
+fn thread_id_from_header(
+    forum_topic: bool,
+    reply_to_msg_id: Option<i32>,
+    reply_to_top_id: Option<i32>,
+) -> Option<i32> {
+    reply_to_top_id.or(if forum_topic { reply_to_msg_id } else { None })
+}
+
+/// Direct reply target from a reply header. A top-level forum
+/// topic message's header points at the topic root; that is
+/// topic membership, not a reply — treating it as one makes
+/// `-prune` without a reply target the whole topic (and adds
+/// the topic root to the delete list). Pyrogram normalizes
+/// `reply_to_message_id` the same way.
+fn reply_to_from_header(
+    forum_topic: bool,
+    reply_to_msg_id: Option<i32>,
+    reply_to_top_id: Option<i32>,
+) -> Option<i32> {
+    if forum_topic
+        && reply_to_msg_id.is_some()
+        && reply_to_msg_id
+            == thread_id_from_header(forum_topic, reply_to_msg_id, reply_to_top_id)
+    {
+        None
+    } else {
+        reply_to_msg_id
+    }
+}
+
+/// Normalized direct-reply target of a message (see
+/// `reply_to_from_header`); grammers' `reply_to_message_id`
+/// returns the raw header value, topic root included.
+pub fn reply_to_message_id_of(message: &Message) -> Option<i32> {
+    match message.reply_header() {
+        Some(tl::enums::MessageReplyHeader::Header(header)) => reply_to_from_header(
+            header.forum_topic,
+            header.reply_to_msg_id,
+            header.reply_to_top_id,
+        ),
+        _ => message.reply_to_message_id(),
+    }
+}
+
+/// `inputReplyToMessage` for a send: into a topic by replying
+/// to its root; replying to a message inside a topic also sets
+/// `top_msg_id`, except for the General topic (id 1) and when
+/// the replied-to message is the topic root itself
+/// (core.telegram.org/api/forum).
+fn input_reply_to(
+    reply_to: Option<i32>,
+    message_thread_id: Option<i32>,
+) -> Option<tl::enums::InputReplyTo> {
+    let thread = message_thread_id.filter(|id| *id != 1);
+    let (reply_to_msg_id, top_msg_id) = match (reply_to, thread) {
+        (Some(reply), Some(topic)) if reply != topic => (reply, Some(topic)),
+        (Some(reply), _) => (reply, None),
+        (None, Some(topic)) => (topic, None),
+        (None, None) => return None,
+    };
+    Some(
+        tl::types::InputReplyToMessage {
+            reply_to_msg_id,
+            top_msg_id,
+            reply_to_peer_id: None,
+            quote_text: None,
+            quote_entities: None,
+            quote_offset: None,
+            monoforum_peer_id: None,
+            todo_item_id: None,
+            poll_option: None,
+            quote_rich: None,
+        }
+        .into(),
+    )
+}
+
+/// Unique-enough `random_id` for raw TL sends (grammers keeps
+/// its generator crate-private): nanosecond clock plus a
+/// process-wide counter so same-nanosecond sends still differ.
+fn generate_random_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static COUNTER: AtomicI64 = AtomicI64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or_default();
+    nanos ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64)
+}
+
+/// Id of the message a raw TL send created, from its updates.
+fn sent_message_id(updates: &tl::enums::Updates, random_id: i64) -> Option<i32> {
+    match updates {
+        tl::enums::Updates::UpdateShortSentMessage(sent) => Some(sent.id),
+        tl::enums::Updates::Updates(updates) => updates
+            .updates
+            .iter()
+            .find_map(|update| match update {
+                tl::enums::Update::MessageId(u) if u.random_id == random_id => Some(u.id),
+                _ => None,
+            })
+            .or_else(|| {
+                updates.updates.iter().find_map(|update| {
+                    let message = match update {
+                        tl::enums::Update::NewMessage(u) => &u.message,
+                        tl::enums::Update::NewChannelMessage(u) => &u.message,
+                        _ => return None,
+                    };
+                    Some(match message {
+                        tl::enums::Message::Message(m) => m.id,
+                        tl::enums::Message::Service(m) => m.id,
+                        tl::enums::Message::Empty(m) => m.id,
+                    })
+                })
+            }),
         _ => None,
     }
 }
@@ -3029,6 +3292,56 @@ mod tests {
             .expect("pre entity");
         assert_eq!(pre.offset + pre.length, utf16_len(&plain));
         assert!(plain.ends_with("bin\nvar"));
+    }
+
+    #[test]
+    fn thread_id_from_reply_header() {
+        // Normal topic message: top id present.
+        assert_eq!(thread_id_from_header(true, Some(50), Some(7)), Some(7));
+        // Top-level topic message: only forum_topic + root id.
+        assert_eq!(thread_id_from_header(true, Some(7), None), Some(7));
+        // Plain reply in a non-forum chat is not a thread.
+        assert_eq!(thread_id_from_header(false, Some(50), None), None);
+        // Comment thread outside a forum.
+        assert_eq!(thread_id_from_header(false, Some(50), Some(42)), Some(42));
+        // General topic / no header fields.
+        assert_eq!(thread_id_from_header(false, None, None), None);
+    }
+
+    #[test]
+    fn reply_to_from_reply_header() {
+        // Top-level topic message: header points at topic root,
+        // which is membership, not a reply.
+        assert_eq!(reply_to_from_header(true, Some(7), Some(7)), None);
+        assert_eq!(reply_to_from_header(true, Some(7), None), None);
+        // Real reply inside a topic.
+        assert_eq!(reply_to_from_header(true, Some(50), Some(7)), Some(50));
+        // Plain reply / comment thread outside a forum.
+        assert_eq!(reply_to_from_header(false, Some(50), None), Some(50));
+        assert_eq!(reply_to_from_header(false, Some(42), Some(42)), Some(42));
+        assert_eq!(reply_to_from_header(true, None, Some(7)), None);
+    }
+
+    #[test]
+    fn input_reply_to_thread_mapping() {
+        let fields = |reply_to, thread| match input_reply_to(reply_to, thread) {
+            Some(tl::enums::InputReplyTo::Message(m)) => {
+                Some((m.reply_to_msg_id, m.top_msg_id))
+            }
+            _ => None,
+        };
+        // Into a topic: reply to the topic root, no top_msg_id.
+        assert_eq!(fields(None, Some(7)), Some((7, None)));
+        // Replying within a topic: top_msg_id carries the topic.
+        assert_eq!(fields(Some(50), Some(7)), Some((50, Some(7))));
+        // Replying to the topic root itself: no top_msg_id.
+        assert_eq!(fields(Some(7), Some(7)), Some((7, None)));
+        // General topic sends/replies as a plain supergroup.
+        assert_eq!(fields(None, Some(1)), None);
+        assert_eq!(fields(Some(50), Some(1)), Some((50, None)));
+        // No thread at all.
+        assert_eq!(fields(None, None), None);
+        assert_eq!(fields(Some(50), None), Some((50, None)));
     }
 
     #[test]

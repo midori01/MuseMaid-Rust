@@ -519,11 +519,13 @@ mod wiring {
                 builtins_b::Action::SendMessage {
                     chat_id,
                     text,
-                    message_thread_id: _,
+                    message_thread_id,
                 } => Action::Send {
                     chat_id,
                     text,
                     reply_to_message_id: None,
+                    message_thread_id: message_thread_id
+                        .and_then(|id| i32::try_from(id).ok()),
                 },
                 builtins_b::Action::DeleteSentMessage { chat_id, message_id } => {
                     Action::DeleteSentMessage {
@@ -539,20 +541,24 @@ mod wiring {
                 builtins_b::Action::Forward {
                     message_id,
                     chat_id,
-                    message_thread_id: _,
+                    message_thread_id,
                 } => Action::Forward {
                     from_chat_id: chat_id,
                     message_id: message_id as i32,
                     to_chat_id: chat_id,
+                    message_thread_id: message_thread_id
+                        .and_then(|id| i32::try_from(id).ok()),
                 },
                 builtins_b::Action::Copy {
                     message_id,
                     chat_id,
-                    message_thread_id: _,
+                    message_thread_id,
                 } => Action::Copy {
                     from_chat_id: chat_id,
                     message_id: message_id as i32,
                     to_chat_id: chat_id,
+                    message_thread_id: message_thread_id
+                        .and_then(|id| i32::try_from(id).ok()),
                 },
                 builtins_b::Action::SendPhoto {
                     chat_id,
@@ -1113,10 +1119,104 @@ mod wiring {
             .and_then(|id| id.bare_id());
         prune::PruneMsg {
             id: msg.id() as i64,
-            reply_to_id: msg.reply_to_message_id().map(|id| id as i64),
+            // Normalized: a top-level topic message's header
+            // points at the topic root, which must not enter
+            // the collector's delete list.
+            reply_to_id: musemaid_telegram::reply_to_message_id_of(msg)
+                .map(|id| id as i64),
             from_user_id,
             from_is_self: from_user_id == Some(self_id) || msg.outgoing(),
         }
+    }
+
+    /// Raw TL message reduced for the prune collectors, with the
+    /// same topic-root reply normalization as `prune_msg`.
+    fn raw_prune_msg(m: &tl::types::Message, self_id: i64) -> prune::PruneMsg {
+        let from_user_id = match &m.from_id {
+            Some(tl::enums::Peer::User(u)) => Some(u.user_id),
+            _ => None,
+        };
+        let reply_to_id = match &m.reply_to {
+            Some(tl::enums::MessageReplyHeader::Header(h)) => {
+                let thread = h.reply_to_top_id.or(if h.forum_topic {
+                    h.reply_to_msg_id
+                } else {
+                    None
+                });
+                if h.forum_topic && h.reply_to_msg_id.is_some() && h.reply_to_msg_id == thread {
+                    None
+                } else {
+                    h.reply_to_msg_id
+                }
+            }
+            _ => None,
+        };
+        prune::PruneMsg {
+            id: m.id as i64,
+            reply_to_id: reply_to_id.map(|id| id as i64),
+            from_user_id,
+            from_is_self: m.out || from_user_id == Some(self_id),
+        }
+    }
+
+    /// Python `get_discussion_replies(chat, topic_id, limit=…)`:
+    /// a forum topic is the message thread of its root service
+    /// message, fetched with `messages.getReplies`, newest
+    /// first. Without this, `-prune` in a topic scanned the
+    /// whole chat and could delete other topics' messages in
+    /// the id range.
+    async fn fetch_discussion_replies(
+        tp: &Transport,
+        peer: PeerRef,
+        topic_id: i32,
+        limit: usize,
+        self_id: i64,
+    ) -> Vec<prune::PruneMsg> {
+        let mut out = Vec::new();
+        let mut offset_id = 0;
+        while out.len() < limit {
+            let page = (limit - out.len()).min(100) as i32;
+            let result = tp
+                .client()
+                .invoke(&tl::functions::messages::GetReplies {
+                    peer: peer.into(),
+                    msg_id: topic_id,
+                    offset_id,
+                    offset_date: 0,
+                    add_offset: 0,
+                    limit: page,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await;
+            let messages = match result {
+                Ok(tl::enums::messages::Messages::Messages(m)) => m.messages,
+                Ok(tl::enums::messages::Messages::Slice(m)) => m.messages,
+                Ok(tl::enums::messages::Messages::ChannelMessages(m)) => m.messages,
+                Ok(_) => Vec::new(),
+                Err(e) => {
+                    eprintln!("musemaid: get_discussion_replies failed: {e}");
+                    break;
+                }
+            };
+            if messages.is_empty() {
+                break;
+            }
+            let mut last_id = offset_id;
+            for raw in &messages {
+                if let tl::enums::Message::Message(m) = raw {
+                    last_id = m.id;
+                    out.push(raw_prune_msg(m, self_id));
+                }
+            }
+            if last_id == offset_id {
+                break;
+            }
+            offset_id = last_id;
+        }
+        out.truncate(limit);
+        out
     }
 
     /// `messages.search` with from_id/min_id, which grammers'
@@ -1169,21 +1269,7 @@ mod wiring {
             for raw in &messages {
                 if let tl::enums::Message::Message(m) = raw {
                     last_id = m.id;
-                    let from_user_id = match &m.from_id {
-                        Some(tl::enums::Peer::User(u)) => Some(u.user_id),
-                        _ => None,
-                    };
-                    out.push(prune::PruneMsg {
-                        id: m.id as i64,
-                        reply_to_id: match &m.reply_to {
-                            Some(tl::enums::MessageReplyHeader::Header(h)) => {
-                                h.reply_to_msg_id.map(|id| id as i64)
-                            }
-                            _ => None,
-                        },
-                        from_user_id,
-                        from_is_self: m.out || from_user_id == Some(self_id),
-                    });
+                    out.push(raw_prune_msg(m, self_id));
                 }
             }
             if out.len() >= cap || last_id == offset_id {
@@ -1431,13 +1517,30 @@ mod wiring {
                         Ok(plan) => plan,
                         Err(action) => return convert_b(vec![action]),
                     };
-                    let history = fetch_history(
-                        &tp,
-                        inv.chat_peer,
-                        plan.limit.max(0) as usize,
-                        inv.self_id,
-                    )
-                    .await;
+                    // In a forum topic, prune only that topic's
+                    // thread; plain chat history would sweep in
+                    // other topics' messages in the id range.
+                    let history = match plan.source {
+                        prune::HistorySource::DiscussionReplies { topic_id } => {
+                            fetch_discussion_replies(
+                                &tp,
+                                inv.chat_peer,
+                                topic_id as i32,
+                                plan.limit.max(0) as usize,
+                                inv.self_id,
+                            )
+                            .await
+                        }
+                        prune::HistorySource::ChatHistory => {
+                            fetch_history(
+                                &tp,
+                                inv.chat_peer,
+                                plan.limit.max(0) as usize,
+                                inv.self_id,
+                            )
+                            .await
+                        }
+                    };
                     let mut store = PrefetchedPruneStore {
                         history,
                         search: Vec::new(),
@@ -3449,15 +3552,21 @@ mod wiring {
                             &self,
                             _chat_id: i64,
                             text: String,
-                            _message_thread_id: Option<i64>,
+                            message_thread_id: Option<i64>,
                         ) -> BoxFuture<'_, Result<i64, dme::PruneError>> {
                             let tp = self.tp.clone();
                             let peer = self.chat_peer;
                             Box::pin(async move {
-                                tp.send_text(peer, &text, None)
-                                    .await
-                                    .map(|id| id as i64)
-                                    .map_err(dme::PruneError::Other)
+                                tp.send_text_in_thread(
+                                    peer,
+                                    &text,
+                                    None,
+                                    message_thread_id
+                                        .and_then(|id| i32::try_from(id).ok()),
+                                )
+                                .await
+                                .map(|id| id as i64)
+                                .map_err(dme::PruneError::Other)
                             })
                         }
                         fn sleep_one_second(&self) -> BoxFuture<'_, ()> {

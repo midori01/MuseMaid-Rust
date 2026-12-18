@@ -30,7 +30,7 @@ pub use proxy_bridge::{
 pub use grammers_client::{media, message, peer, session, tl, update, Client};
 #[cfg(feature = "grammers")]
 pub use runtime::{
-    execute_actions, gate, html_input, markdown_input, permission_name, run_blocking as run_runtime_blocking,
+    execute_actions, gate, html_input, markdown_input, permission_name, reply_to_message_id_of, run_blocking as run_runtime_blocking,
     Action, BackgroundJob, ChatKind, CommandEntry, CommandHandler, CommandMeta,
     CommandRegistry, FnHandler, ForwardSnapshot, GateDecision, IncomingDecision,
     Invocation, MediaSnapshot, MessageFacts, NoSudo, ParseMode, PluginAdapter,

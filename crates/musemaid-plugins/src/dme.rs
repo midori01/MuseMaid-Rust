@@ -330,8 +330,9 @@ pub trait DmeBackend: Send + Sync {
     /// `musemaid.utils.bot_utils.log` (log channel / stdout).
     fn log(&self, text: String) -> BoxFuture<'_, ()>;
     /// `send_prune_notify`: send the notification, return its id.
-    /// `message_thread_id` is Python's topic threading; the current
-    /// CommandContext does not carry it, so the plugin passes None.
+    /// `message_thread_id` is Python's topic threading, carried
+    /// from the command message so the notification lands in
+    /// the same forum topic.
     fn send_notify(
         &self,
         chat_id: i64,
