@@ -72,13 +72,18 @@ pub const MARKDOWN_MAX_CHARS: usize = 4000;
 /// groups. One public summary at a time, plus global and
 /// per-user cooldowns between accepted requests, so group
 /// members cannot burn the summary backend or spam the group.
-/// Owner requests never touch this. Rejected requests are
-/// dropped silently by the handler (no reply = no spam vector).
+/// Owner requests never touch this. Rejected requests get one
+/// short bot feedback per user per cooldown episode (see
+/// [`PublicSumLimiter::claim_feedback`]), so the requester is
+/// not left guessing, without opening a spam vector.
 #[derive(Debug, Default)]
 pub struct PublicSumLimiter {
     running: bool,
     last_global_unix: Option<i64>,
     last_by_user: HashMap<i64, i64>,
+    /// sender -> accepted-start unix of the episode they were
+    /// already sent rejection feedback for.
+    feedback_episode_by_user: HashMap<i64, i64>,
 }
 
 /// Why a public `-sum` was rejected by the limiter. Logged by
@@ -151,6 +156,40 @@ impl PublicSumLimiter {
     pub fn finish(&mut self) {
         self.running = false;
     }
+
+    /// Claim the one rejection-feedback slot for `sender_id` in
+    /// the current cooldown episode. Returns true exactly once
+    /// per user per episode: an episode is identified by the
+    /// accepted start that caused the rejection (the running /
+    /// global-cooldown start, or the sender's own last accepted
+    /// start for per-user cooldown), so busy-then-cooldown in
+    /// the same episode still yields a single message, and the
+    /// next accepted summary re-arms feedback for everyone.
+    pub fn claim_feedback(
+        &mut self,
+        sender_id: i64,
+        rejection: PublicSumRejection,
+    ) -> bool {
+        let episode = match rejection {
+            PublicSumRejection::Running
+            | PublicSumRejection::GlobalCooldown { .. } => self.last_global_unix,
+            PublicSumRejection::UserCooldown { .. } => {
+                self.last_by_user.get(&sender_id).copied()
+            }
+            PublicSumRejection::InvalidSender => None,
+        };
+        let Some(episode) = episode else {
+            return false;
+        };
+        if self.feedback_episode_by_user.get(&sender_id) == Some(&episode) {
+            return false;
+        }
+        self.feedback_episode_by_user.insert(sender_id, episode);
+        // Bound memory like last_by_user.
+        self.feedback_episode_by_user
+            .retain(|_, t| episode - *t < 86_400);
+        true
+    }
 }
 
 /// RAII release for an acquired public-sum slot: frees the
@@ -209,6 +248,41 @@ pub fn public_waiting_message(lang: SumLang) -> &'static str {
         SumLang::En => "⏳ Got it — summarizing and generating the brief image…",
         SumLang::Ja => "⏳ 受け付けました。要約と速報画像を生成中…",
     }
+}
+
+/// Short bot feedback when a public `-sum` is rejected by the
+/// limiter, so the requester knows it was seen. `None` for an
+/// unresolved sender (nothing sensible to reply to).
+pub fn public_rejection_message(
+    lang: SumLang,
+    rejection: PublicSumRejection,
+) -> Option<String> {
+    let remaining = match rejection {
+        PublicSumRejection::Running => {
+            return Some(
+                match lang {
+                    SumLang::Zh => "⏳ 正在生成上一份总结，请稍后再试。",
+                    SumLang::En => {
+                        "⏳ A summary is already being generated; please try again shortly."
+                    }
+                    SumLang::Ja => "⏳ 前回の要約を生成中です。少し待ってから再試行してください。",
+                }
+                .to_string(),
+            );
+        }
+        PublicSumRejection::GlobalCooldown { remaining_secs }
+        | PublicSumRejection::UserCooldown { remaining_secs } => remaining_secs,
+        PublicSumRejection::InvalidSender => return None,
+    };
+    Some(match lang {
+        SumLang::Zh => format!("⏳ 冷却中，还剩 {remaining} 秒后再试。"),
+        SumLang::En => {
+            format!("⏳ Cooling down; please try again in {remaining}s.")
+        }
+        SumLang::Ja => {
+            format!("⏳ クールダウン中です。あと {remaining} 秒で再試行できます。")
+        }
+    })
 }
 
 pub fn no_messages_message(lang: SumLang) -> &'static str {
@@ -1640,6 +1714,54 @@ mod tests {
             l.try_acquire(0, 9999, 300, 900),
             Err(PublicSumRejection::InvalidSender)
         );
+    }
+
+    #[test]
+    fn public_sum_feedback_once_per_episode() {
+        let mut l = PublicSumLimiter::default();
+        assert!(l.try_acquire(7, 1000, 300, 900).is_ok());
+        // Busy: first feedback for user 8, repeats suppressed,
+        // other users still get their own.
+        assert!(l.claim_feedback(8, PublicSumRejection::Running));
+        assert!(!l.claim_feedback(8, PublicSumRejection::Running));
+        assert!(l.claim_feedback(9, PublicSumRejection::Running));
+        l.finish();
+        // Same episode cooling down: no second message.
+        assert!(!l.claim_feedback(
+            8,
+            PublicSumRejection::GlobalCooldown { remaining_secs: 100 }
+        ));
+        // Next accepted summary re-arms feedback.
+        assert!(l.try_acquire(9, 1300, 300, 900).is_ok());
+        assert!(l.claim_feedback(8, PublicSumRejection::Running));
+        l.finish();
+        // Per-user cooldown feedback once per own episode.
+        assert!(l.claim_feedback(
+            7,
+            PublicSumRejection::UserCooldown { remaining_secs: 300 }
+        ));
+        assert!(!l.claim_feedback(
+            7,
+            PublicSumRejection::UserCooldown { remaining_secs: 200 }
+        ));
+        assert!(!l.claim_feedback(0, PublicSumRejection::InvalidSender));
+        // Message wording carries the remaining seconds.
+        let msg = public_rejection_message(
+            SumLang::Zh,
+            PublicSumRejection::GlobalCooldown { remaining_secs: 42 },
+        )
+        .unwrap();
+        assert!(msg.contains("42"), "{msg}");
+        assert!(public_rejection_message(
+            SumLang::En,
+            PublicSumRejection::Running
+        )
+        .is_some());
+        assert!(public_rejection_message(
+            SumLang::Zh,
+            PublicSumRejection::InvalidSender
+        )
+        .is_none());
     }
 
     #[test]

@@ -2541,6 +2541,35 @@ mod wiring {
                                     "musemaid: public -sum rejected chat {} msg {} sender {} reason {reason}",
                                     inv.chat_id, inv.message_id, inv.sender_id
                                 );
+                                // One short bot feedback per user
+                                // per cooldown episode, so the
+                                // requester is not left guessing
+                                // (Baby, 2026-12-18) without a
+                                // spam vector.
+                                let lang =
+                                    musemaid_plugins::sum_args::parse_sum_args(
+                                        &inv.command.raw_args,
+                                    )
+                                    .map(|a| a.lang)
+                                    .unwrap_or(
+                                        musemaid_plugins::sum_args::SumLang::Zh,
+                                    );
+                                let claim = public_limiter
+                                    .lock()
+                                    .unwrap()
+                                    .claim_feedback(inv.sender_id, reason);
+                                if claim {
+                                    if let Some(text) =
+                                        sum::public_rejection_message(lang, reason)
+                                    {
+                                        let _ = run_bot(sum::BotJob::send_text(
+                                            inv.chat_id,
+                                            Some(inv.message_id as i64),
+                                            text,
+                                        ))
+                                        .await;
+                                    }
+                                }
                                 return Vec::new();
                             }
                         }
