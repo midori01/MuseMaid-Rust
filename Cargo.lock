@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "musemaid"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "musemaid-core",
  "musemaid-plugins",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "musemaid-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -1314,7 +1314,7 @@ dependencies = [
 
 [[package]]
 name = "musemaid-plugins"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "musemaid-telegram"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "grammers-client",
  "grammers-session",

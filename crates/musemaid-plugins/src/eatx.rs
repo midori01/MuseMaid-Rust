@@ -65,7 +65,73 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Process-unique suffix for temp files, so concurrent `-x`
+/// invocations never share a path. Commands run on separate
+/// blocking threads, so fixed names (`eat.webp`, per-peer avatar
+/// files) let one invocation truncate, send, or delete another's
+/// file mid-flight. Mixed from time/pid/counter (splitmix64, as
+/// in `sum::fresh_req_id`); the counter alone guarantees
+/// uniqueness within the process.
+pub fn fresh_temp_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    // splitmix64 finalizer
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    format!("{z:016x}")
+}
+
+/// Unique temp path next to `path` (same directory, so the final
+/// `rename` stays on one filesystem and is atomic). Hidden name
+/// so template/config scans never mistake it for a real file.
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp_name = format!(".{name}.{}.tmp", fresh_temp_suffix());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Write `bytes` to `path` atomically (unique tmp + rename):
+/// concurrent readers see the old file or the new one, never a
+/// truncated/partial write.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = temp_sibling(path);
+    let result =
+        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Best-effort removal of the downloaded avatar temp files.
+fn remove_avatar_files(photo: &Path, sender_photo: Option<&Path>) {
+    let _ = std::fs::remove_file(photo);
+    if let Some(sender) = sender_photo {
+        let _ = std::fs::remove_file(sender);
+    }
+}
 
 pub const COMMAND: &str = "x";
 pub const DESCRIPTION: &str = "生成一张 吃头像 图片\n\
@@ -1105,28 +1171,42 @@ impl JsonFileKvStore {
         }
     }
     fn write_all(&self, map: &BTreeMap<String, String>) {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let body = map
             .iter()
             .map(|(k, v)| format!("{}: {}", json_escape(k), json_escape(v)))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = std::fs::write(&self.path, format!("{{{body}}}"));
+        // Atomic tmp + rename: a concurrent reader must never see
+        // the truncated file an in-place write exposes (it would
+        // parse as an empty store and drop every other key).
+        let _ = write_atomically(&self.path, format!("{{{body}}}").as_bytes());
     }
 }
+
+/// Serializes [`JsonFileKvStore`] read-modify-write cycles.
+/// Each command builds its own store instance on its own
+/// blocking thread, so without this two concurrent `set`s read
+/// the same snapshot and the later write loses the earlier key.
+/// One userbot process owns the file, so an in-process lock
+/// suffices; `get` needs none (writes land by atomic rename).
+static KV_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 impl EatKvStore for JsonFileKvStore {
     fn get(&self, key: &str) -> Option<String> {
         self.read_all().get(key).cloned()
     }
     fn set(&mut self, key: &str, value: &str) {
+        let _guard = KV_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map = self.read_all();
         map.insert(key.to_string(), value.to_string());
         self.write_all(&map);
     }
     fn delete(&mut self, key: &str) {
+        let _guard = KV_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map = self.read_all();
         map.remove(key);
         self.write_all(&map);
@@ -1206,24 +1286,36 @@ impl EatBackend {
 
     /// Python `downloadFileFromUrl`: 0 on success (body written
     /// regardless of HTTP status), -1 on transport error.
+    /// Downloads to a unique sibling temp file and renames over
+    /// `path` only on success: writing straight to `path` would
+    /// expose a partial file to concurrent commands (their
+    /// `exists()` checks pass on a truncated template/config)
+    /// and a failed re-download would clobber the previously
+    /// good file, since curl truncates its `-o` target up front.
     pub fn download_url_to(&self, url: &str, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let tmp = temp_sibling(path);
         let mut cmd = Command::new(&self.curl_bin);
         cmd.args(crate::curl_base_args(
             self.proxy.as_deref(),
             self.ca_file.as_deref(),
         ))
         .args(["--max-time", "60", "-o"])
-        .arg(path)
+        .arg(&tmp)
         .arg(url);
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if out.status.success() && path.exists() {
-            Ok(())
-        } else {
-            Err(format!("curl exited {}", out.status))
+        let result = match cmd.output() {
+            Ok(out) if out.status.success() && tmp.exists() => {
+                std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+            }
+            Ok(out) => Err(format!("curl exited {}", out.status)),
+            Err(e) => Err(e.to_string()),
+        };
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
+        result
     }
 
     /// Ensure builtin templates 1..=6 exist, downloading missing
@@ -1364,7 +1456,10 @@ impl EatBackend {
     /// avatar file; `sender_photo` the command sender's avatar
     /// (chained templates composite it as the second layer, as
     /// Python re-downloads `context.from_user`'s photo). Output
-    /// is `<eat_dir>/eat.webp`.
+    /// is a unique `<eat_dir>/eat-<suffix>.webp` per call (the
+    /// fixed `eat.webp` let concurrent commands overwrite, send,
+    /// and delete each other's sticker); the caller removes it
+    /// after sending.
     pub fn composite(
         &self,
         config: &EatConfig,
@@ -1374,7 +1469,9 @@ impl EatBackend {
         sender_photo: Option<&Path>,
         en: bool,
     ) -> Result<EatCompositeOutcome, EatCompositeError> {
-        let out_path = self.eat_dir.join("eat.webp");
+        let out_path = self
+            .eat_dir
+            .join(format!("eat-{}.webp", fresh_temp_suffix()));
         let positions = config
             .positions
             .iter()
@@ -1423,7 +1520,7 @@ impl EatBackend {
         let out = child
             .wait_with_output()
             .map_err(|e| EatCompositeError::Backend(e.to_string()))?;
-        match out.status.code() {
+        let result = match out.status.code() {
             Some(0) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let chain_error = stdout
@@ -1431,7 +1528,7 @@ impl EatBackend {
                     .find_map(|l| l.strip_prefix("CHAIN_ERROR "))
                     .map(|suffix| template_load_error(suffix.trim(), en));
                 Ok(EatCompositeOutcome {
-                    path: out_path,
+                    path: out_path.clone(),
                     chain_error,
                 })
             }
@@ -1440,7 +1537,13 @@ impl EatBackend {
             _ => Err(EatCompositeError::Backend(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
             )),
+        };
+        if result.is_err() {
+            // Unique name means nothing overwrites a partial
+            // output later; don't litter eat_dir with it.
+            let _ = std::fs::remove_file(&out_path);
         }
+        result
     }
 
     fn random_roll(&self) -> u32 {
@@ -1556,6 +1659,7 @@ impl EatBackend {
                     match self.parse_local_config() {
                         Ok(c) => c,
                         Err(_) => {
+                            remove_avatar_files(photo, sender_photo);
                             return EatOutcome::Edit(
                                 err_load_config_text(en).to_string(),
                             );
@@ -1566,21 +1670,20 @@ impl EatBackend {
                 };
                 self.ensure_template_files(&config, &template);
                 let progress = generating_message(&config.notifies, &template, en);
-                match self.composite(&config, &template, rotate, photo, sender_photo, en) {
-                    Ok(outcome) => {
-                        // Python safe_remove of the downloaded
-                        // avatar files after saving the sticker.
-                        let _ = std::fs::remove_file(photo);
-                        if let Some(sender) = sender_photo {
-                            let _ = std::fs::remove_file(sender);
-                        }
-                        EatOutcome::Sticker {
-                            progress_message: progress,
-                            path: outcome.path,
-                            reply_to_message_id,
-                            chain_error: outcome.chain_error,
-                        }
-                    }
+                let result =
+                    self.composite(&config, &template, rotate, photo, sender_photo, en);
+                // Python safe_remove of the downloaded avatar
+                // files after saving the sticker; also on failure,
+                // since avatar paths are unique per invocation now
+                // and nothing would ever overwrite a leaked file.
+                remove_avatar_files(photo, sender_photo);
+                match result {
+                    Ok(outcome) => EatOutcome::Sticker {
+                        progress_message: progress,
+                        path: outcome.path,
+                        reply_to_message_id,
+                        chain_error: outcome.chain_error,
+                    },
                     Err(EatCompositeError::TemplateLoad(id)) => {
                         EatOutcome::Edit(template_load_error(&id, en))
                     }
@@ -2113,6 +2216,71 @@ mod tests {
     }
 
     #[test]
+    fn eatx_kv_concurrent_sets_do_not_lose_keys() {
+        let dir = test_dir("kv-concurrent");
+        let path = dir.join("eat-kv.json");
+        // Each command builds its own store on its own thread;
+        // concurrent read-modify-write must not lose keys.
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut kv = JsonFileKvStore { path };
+                    kv.set(&format!("key{i}"), &format!("value{i}"));
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let kv = JsonFileKvStore { path };
+        for i in 0..16 {
+            assert_eq!(
+                kv.get(&format!("key{i}")).as_deref(),
+                Some(format!("value{i}").as_str()),
+                "key{i} lost"
+            );
+        }
+        // No temp litter from the atomic writes.
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eatx_download_is_atomic_and_preserves_on_failure() {
+        let dir = test_dir("download-atomic");
+        let backend = fake_backend(&dir);
+        let target = dir.join("mask3.png");
+        std::fs::write(&target, b"OLD").unwrap();
+        // Fake curl fails for mask3 without writing its -o file:
+        // the previously good file must survive untouched.
+        assert!(backend
+            .download_url_to("https://repo.lvlv.lv/eat/mask3.png", &target)
+            .is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+        // A successful download replaces it wholesale.
+        backend
+            .download_url_to("https://repo.lvlv.lv/eat/eatqv.png", &target)
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"PNGDATA");
+        // No temp litter either way.
+        assert!(std::fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn eatx_execute_control_actions() {
         let dir = test_dir("execute");
         let backend = fake_backend(&dir);
@@ -2282,6 +2450,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome.chain_error, None);
+        let first_path = outcome.path.clone();
         let bytes = std::fs::read(&outcome.path).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WEBP");
@@ -2316,6 +2485,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome.chain_error, None);
+        // Each composite gets its own output file, so concurrent
+        // commands cannot overwrite/send/delete each other's.
+        assert_ne!(outcome.path, first_path);
+        assert!(first_path.exists());
         // Without sender avatar the chain fails but sticker saves.
         let outcome = backend
             .composite(&config, &TemplateId::Name("jm".into()), true, &photo, None, false)

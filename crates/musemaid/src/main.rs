@@ -3258,9 +3258,13 @@ mod wiring {
         peer: &Peer,
         tag: &str,
     ) -> Option<PathBuf> {
+        // Unique per invocation: a fixed per-peer name (the
+        // sender is always the same user) let concurrent `-x`
+        // commands truncate/delete each other's avatar file.
         let path = std::env::temp_dir().join(format!(
-            "musemaid-eatx-{tag}-{}.jpg",
-            peer.id().bare_id().unwrap_or_default()
+            "musemaid-eatx-{tag}-{}-{}.jpg",
+            peer.id().bare_id().unwrap_or_default(),
+            eatx::fresh_temp_suffix()
         ));
         // Direct current-avatar download first, like Python's
         // download_media(user.photo.big_file_id): getUserPhotos
@@ -3289,6 +3293,7 @@ mod wiring {
                 eprintln!(
                     "musemaid: eatx {tag} peer_ref unavailable: {other:?}"
                 );
+                let _ = std::fs::remove_file(&path);
                 return None;
             }
         };
@@ -3299,6 +3304,7 @@ mod wiring {
                 eprintln!(
                     "musemaid: eatx {tag} profile photos empty/failed: {other:?}"
                 );
+                let _ = std::fs::remove_file(&path);
                 return None;
             }
         };
@@ -3308,6 +3314,7 @@ mod wiring {
                 eprintln!(
                     "musemaid: eatx {tag} profile photo download failed: {e}"
                 );
+                let _ = std::fs::remove_file(&path);
                 None
             }
         }
