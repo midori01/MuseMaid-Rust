@@ -20,7 +20,6 @@ if [ "$DESIRED" != "running" ]; then
   echo "STOPPED desired-state=$DESIRED"
   exit 0
 fi
-export PATH="$HOME/.cargo/bin:$PATH"
 export http_proxy="${http_proxy:-http://hatch-egress-proxy:3128}"
 export https_proxy="${https_proxy:-http://hatch-egress-proxy:3128}"
 export HTTP_PROXY="${HTTP_PROXY:-$http_proxy}"
@@ -30,7 +29,7 @@ chmod 600 "$DEPLOY/musemaid.toml" "$DEPLOY/data/musemaid.session" "$DEPLOY/data/
 
 # Sync canonical copies repo -> deploy (when repo present).
 if [ -d "$REPO/deploy" ]; then
-  for f in ensure.sh musemaid.service sum-inline.service sum_inline_bot.py install-toolchain.sh install-deps.sh; do
+  for f in ensure.sh musemaid.service sum-inline.service sum_inline_bot.py install-deps.sh; do
     # Atomic tmp+mv: ensure.sh overwriting itself in place would
     # corrupt the running bash (it reads the script incrementally);
     # mv swaps the inode, the running copy keeps the old one.
@@ -79,15 +78,55 @@ if systemctl is-active --quiet musemaid.service 2>/dev/null; then
   exit 0
 fi
 
-if ! command -v cargo >/dev/null 2>&1; then
-  "$DEPLOY/install-toolchain.sh" || { echo "FAIL toolchain install"; exit 1; }
-fi
+# Binaries come from GitHub releases only (same path as -update);
+# never compile locally. Fetch the latest release tarball, verify
+# sha256, smoke-test, then atomically swap into bin/.
+fetch_release_binaries() {
+  local arch tag asset base tmp pkg rc
+  case "$(uname -m)" in
+    x86_64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) echo "unsupported arch $(uname -m)" >&2; return 1 ;;
+  esac
+  tmp="$(mktemp -d "$DEPLOY/.release-fetch.XXXXXX")" || return 1
+  tag="$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' \
+    https://api.github.com/repos/midori01/MuseMaid-Rust/releases/latest \
+    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
+  asset="musemaid-rust-$tag-linux-$arch.tar.gz"
+  base="https://github.com/midori01/MuseMaid-Rust/releases/download/$tag"
+  pkg="$tmp/musemaid-rust-$tag-linux-$arch"
+  # --no-same-owner: keepalive may run as root without CAP_CHOWN,
+  # where GNU tar defaults to preserving the tarball's uid/gid.
+  [ -n "$tag" ] \
+    && curl -fsSL -m 180 -o "$tmp/$asset" "$base/$asset" \
+    && curl -fsSL -m 60 -o "$tmp/$asset.sha256" "$base/$asset.sha256" \
+    && (cd "$tmp" && sha256sum -c "$asset.sha256" >/dev/null) \
+    && tar --no-same-owner -xzf "$tmp/$asset" -C "$tmp" \
+    && chmod +x "$pkg/musemaid" "$pkg/login" \
+    && "$pkg/musemaid" --version >/dev/null \
+    && cp "$pkg/musemaid" "$DEPLOY/bin/.musemaid.new" \
+    && cp "$pkg/login" "$DEPLOY/bin/.login.new" \
+    && chmod 755 "$DEPLOY/bin/.musemaid.new" "$DEPLOY/bin/.login.new" \
+    && mv -f "$DEPLOY/bin/.musemaid.new" "$DEPLOY/bin/musemaid" \
+    && mv -f "$DEPLOY/bin/.login.new" "$DEPLOY/bin/login"
+  rc=$?
+  rm -rf "$tmp"
+  [ "$rc" = 0 ] && echo "fetched $tag release binaries"
+  return "$rc"
+}
 if [ ! -x "$DEPLOY/bin/musemaid" ] || [ ! -x "$DEPLOY/bin/login" ]; then
-  mkdir -p "$REPO/target/tmp"
-  (cd "$REPO" && TMPDIR="$REPO/target/tmp" cargo build --release --workspace --features musemaid/login) \
-    || { echo "FAIL cargo build"; exit 1; }
-  cp "$REPO/target/release/musemaid" "$REPO/target/release/login" "$DEPLOY/bin/" \
-    || { echo "FAIL binary copy"; exit 1; }
+  # Backoff: ensure runs every 60s; don't hammer the GitHub API
+  # (unauthenticated rate limit) while a fetch keeps failing.
+  stamp="$DEPLOY/.release-fetch-attempt"
+  now="$(date +%s)"; last="$(cat "$stamp" 2>/dev/null || echo 0)"
+  case "$last" in *[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -lt 600 ]; then
+    echo "FAIL binaries missing; release fetch backoff"
+    exit 1
+  fi
+  echo "$now" > "$stamp"
+  fetch_release_binaries || { echo "FAIL release fetch"; exit 1; }
+  rm -f "$stamp"
 fi
 [ -f "$DEPLOY/musemaid.toml" ] || { echo "FAIL $DEPLOY/musemaid.toml missing"; exit 1; }
 [ -f "$DEPLOY/data/musemaid.session" ] || { echo "FAIL login pending: session missing"; exit 1; }
