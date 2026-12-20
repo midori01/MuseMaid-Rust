@@ -298,6 +298,41 @@ fn run_mode(_args: &Args, _config: Config, _prefix: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+#[cfg(any(feature = "login", test))]
+fn limit_shell_output(text: &mut String) {
+    const LIMIT: usize = 20_000;
+    if text.len() > LIMIT {
+        text.truncate(text.floor_char_boundary(LIMIT));
+        text.push_str("\n[truncated]");
+    }
+}
+
+#[cfg(any(feature = "login", test))]
+fn asset_url<'a>(release: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    let asset = release["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"] == name)?;
+    asset["browser_download_url"].as_str()
+}
+
+#[test]
+fn truncation_respects_utf8_boundaries() {
+    let mut text = "中".repeat(6_667);
+    limit_shell_output(&mut text);
+    assert_eq!(text, "中".repeat(6_666) + "\n[truncated]");
+}
+
+#[test]
+fn release_assets_match_exact_names() {
+    let release = serde_json::json!({"assets": [
+        {"name": "old-app.tar.gz", "browser_download_url": "/old-app.tar.gz"},
+        {"name": "app.tar.gz", "browser_download_url": "/app.tar.gz"}
+    ]});
+    assert_eq!(asset_url(&release, "app.tar.gz"), Some("/app.tar.gz"));
+    assert_eq!(asset_url(&release, "app.tar.gz.sha256"), None);
+}
+
 #[cfg(feature = "login")]
 mod wiring {
     use super::*;
@@ -622,7 +657,7 @@ mod wiring {
             .map_err(|e| e.to_string())?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         text += &String::from_utf8_lossy(&out.stderr);
-        if text.len() > 20000 { text.truncate(20000); text.push_str("\n[truncated]"); }
+        limit_shell_output(&mut text);
         Ok(text.trim().to_string())
     }
 
@@ -664,26 +699,17 @@ mod wiring {
             "curl -fsSL -H 'Accept: application/vnd.github+json' \
              https://api.github.com/repos/midori01/MuseMaid-Rust/releases/latest",
         )?;
-        let field = |key: &str| -> Option<String> {
-            let pat = format!("\"{key}\": \"");
-            let start = api.find(&pat)? + pat.len();
-            let end = api[start..].find('"')? + start;
-            Some(api[start..end].to_string())
-        };
-        let tag = field("tag_name").ok_or("no tag_name in release")?;
+        let release: serde_json::Value = serde_json::from_str(&api).map_err(|e| e.to_string())?;
+        let tag = release["tag_name"]
+            .as_str()
+            .ok_or("no tag_name in release")?
+            .to_owned();
         if !force && tag.trim_start_matches('v') == VERSION {
             return Ok((tag, false));
         }
         let asset = format!("musemaid-rust-{tag}-linux-{arch}.tar.gz");
-        let url_for = |name: &str| -> Option<String> {
-            api.split("\"browser_download_url\": \"")
-                .skip(1)
-                .filter_map(|s| s.split('"').next())
-                .find(|u| u.ends_with(name))
-                .map(|u| u.to_string())
-        };
-        let tar_url = url_for(&asset).ok_or_else(|| format!("no asset {asset}"))?;
-        let sha_url = url_for(&format!("{asset}.sha256"));
+        let tar_url = asset_url(&release, &asset).ok_or_else(|| format!("no asset {asset}"))?;
+        let sha_url = asset_url(&release, &format!("{asset}.sha256"));
         let tmp = std::env::temp_dir().join(format!("musemaid-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;

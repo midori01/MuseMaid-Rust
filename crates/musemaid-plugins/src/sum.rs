@@ -18,33 +18,10 @@
 //! inline bot and reads the bot username from
 //! `<sum_dir>/bot_username`, exactly like Python; the bot token
 //! is never touched here.
-//!
-//! Transport gaps (precisely what musemaid-core/`musemaid-telegram` must
-//! add): chat-history fetch (`get_chat_history` with
-//! [`fetch_limit`], yielding [`SumMessage`]s plus chat
-//! title/type/username), progress edit then final delivery as a
-//! sequence, inline-bot result send
-//! (`InlineBotResult { bot_username, query, attempts,
-//! retry_secs, delete_command_on_success }` — query is the
-//! request id, the bot answers only the owner), rich edit/send
-//! (`EditRich { html }`, `SendRich { html,
-//! delete_command_on_success }`), markdown-parse-mode edit
-//! (`EditMarkdown(String)`; also the usage message), command
-//! deletion, and photo send for the brief image. See
-//! [`SumTransportAction`] / [`SumBackend::delivery_actions`].
-//! [`SumPlugin::handle`] therefore answers usage errors and
-//! reports the history-fetch gap; the full flow is
-//! [`SumBackend::submit`] → waiting edit →
-//! [`SumBackend::poll_result`] → delivery actions →
-//! [`SumBackend::wait_brief_image`].
-//!
-//! Note: sum.py's `USAGE` string differs from
-//! [`crate::sum_args::SUM_USAGE`] (which came from an earlier
-//! draft); the one here is the live plugin's, with the Rust
-//! `~` prefix.
 
 use crate::speednext::format_timestamp_utc;
 use crate::sum_args::{parse_sum_args, SumLang};
+pub use musemaid_core::markdown::escape_html as html_escape;
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -579,21 +556,7 @@ pub struct SumRequest {
 }
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    serde_json::to_string(s).expect("strings always serialize")
 }
 
 impl SumRequest {
@@ -718,22 +681,6 @@ fn match_link(line: &str, i: usize) -> Option<(usize, usize, Inline)> {
             url: url.to_string(),
         },
     ))
-}
-
-/// Python `html.escape(s)` (quote=True): & < > " '.
-pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn inline_html(line: &str) -> String {

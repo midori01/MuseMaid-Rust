@@ -10,7 +10,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -31,7 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --release -p musemaid --features login --bins
+        run: cargo build --locked --release -p musemaid --features login --bins
       - name: Package
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -54,6 +54,8 @@ jobs:
             dist/*.sha256
 
   release:
+    permissions:
+      contents: write
     needs: build
     runs-on: ubuntu-latest
     steps:

@@ -140,84 +140,25 @@ impl PluginRemote {
 pub type VersionMap = BTreeMap<String, f64>;
 
 /// Parse the flat `{"name": 1.23, ...}` object Python writes.
-/// Hand-rolled because `serde_json` is only a dev-dependency here;
-/// values that are not numbers are skipped (Python
-/// `get_local_version` would `float()`-crash on them, we are lenient).
+/// Ignore nonnumeric entries without treating nested keys as plugins.
 pub fn parse_version_map(text: &str) -> VersionMap {
-    let mut map = VersionMap::new();
-    let bytes: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == '"' {
-            if let Some((key, next)) = read_json_string(&bytes, i) {
-                i = next;
-                // skip whitespace and ':'
-                while i < bytes.len() && (bytes[i].is_whitespace() || bytes[i] == ':') {
-                    i += 1;
-                }
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit() || matches!(bytes[i], '.' | '-' | '+' | 'e' | 'E'))
-                {
-                    i += 1;
-                }
-                if start < i {
-                    if let Ok(v) = bytes[start..i].iter().collect::<String>().parse::<f64>() {
-                        map.insert(key, v);
-                    }
-                }
-                continue;
-            }
-        }
-        i += 1;
-    }
-    map
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str(text) else {
+        return VersionMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v.as_f64()?)))
+        .collect()
 }
 
-fn read_json_string(chars: &[char], start: usize) -> Option<(String, usize)> {
-    if chars.get(start) != Some(&'"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut i = start + 1;
-    while i < chars.len() {
-        match chars[i] {
-            '"' => return Some((out, i + 1)),
-            '\\' if i + 1 < chars.len() => {
-                out.push(match chars[i + 1] {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    c => c,
-                });
-                i += 2;
-            }
-            c => out.push(c),
-        }
-        i += 1;
-    }
-    None
-}
-
-/// `json.dump(version_map, f, indent=4)` equivalent (sorted keys —
-/// Python keeps insertion order; sorted is deterministic and the
-/// file is machine-read only).
 pub fn format_version_map(map: &VersionMap) -> String {
-    if map.is_empty() {
-        return "{}".to_string();
-    }
-    let mut out = String::from("{\n");
-    let n = map.len();
-    for (idx, (k, v)) in map.iter().enumerate() {
-        out.push_str(&format!(
-            "    \"{}\": {}{}\n",
-            k.replace('\\', "\\\\").replace('"', "\\\""),
-            format_version(*v),
-            if idx + 1 < n { "," } else { "" }
-        ));
-    }
-    out.push('}');
-    out
+    use serde::Serialize;
+    use serde_json::ser::{PrettyFormatter, Serializer};
+    let mut out = Vec::new();
+    let fmt = PrettyFormatter::with_indent(b"    ");
+    map.serialize(&mut Serializer::with_formatter(&mut out, fmt))
+        .unwrap();
+    String::from_utf8(out).unwrap()
 }
 
 /// Python float repr for versions: `1.0`, `2.35`.
@@ -884,6 +825,9 @@ mod tests {
         let text = format_version_map(&map);
         assert_eq!(text, "{\n    \"dc\": 1.0,\n    \"ip\": 2.35\n}");
         assert_eq!(parse_version_map(&text), map);
+        let mixed = r#"{"\u0064c":1,"ip":2.35,"meta":{"ghost":3},"skip":false}"#;
+        assert_eq!(parse_version_map(mixed), map);
+        assert!(parse_version_map(r#"{"dc":1"#).is_empty());
         assert_eq!(parse_version_map("{}"), VersionMap::new());
         assert_eq!(format_version_map(&VersionMap::new()), "{}");
     }
@@ -1005,8 +949,6 @@ mod tests {
 
     #[test]
     fn remote_list_json_shape() {
-        // Fixture in the list.json shape; serde_json is dev-only,
-        // the wiring phase parses real downloads the same way.
         let text = r#"{"list":[{"name":"dc","version":1.5,"section":"s",
             "maintainer":"m","size":"1KB","supported":true,
             "des_short":"d"}]}"#;

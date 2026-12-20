@@ -1,6 +1,4 @@
 //! `eatx` plugin (command `-x`): generate an "eat avatar" sticker.
-//! Port of plugins/eatx.py — decision logic plus (Phase 3) the
-//! real backend.
 //!
 //! Python composites with PIL: the target's avatar is masked by
 //! `mask<N>.png` and pasted onto `eat<N>.png` at `positions[N]`,
@@ -8,30 +6,14 @@
 //! optionally followed by a chained second template
 //! (`positions[N][2]`), then scaled so the long side is 512 and
 //! saved as WebP. [`EatBackend::composite`] runs that exact PIL
-//! pipeline via an embedded script (musemaid-plugins has no image
-//! dependency and this worker may not edit `Cargo.toml`; native
-//! replacement is the `image` crate with png/jpeg/webp). The
-//! backend also downloads builtin/remote templates with curl
+//! pipeline via an embedded script. The backend also downloads
+//! builtin/remote templates with curl
 //! through the egress proxy, parses/merges `config.json`, and
 //! executes every control action. [`EatImageBackend`]/[`eat_it`]
 //! remain as the pure-geometry port.
 //!
-//! Transport gaps (precisely what musemaid-core/`musemaid-telegram` must
-//! add): resolving the target user (`get_users`, reply sender),
-//! confirming `user.photo` exists, downloading target and sender
-//! avatars to files, progress edits (`正在更新远程配置文件`,
-//! `正在生成 …`), sending the WebP document
-//! (`SendDocument { path, reply_to_message_id,
-//! message_thread_id, delete_command_on_success, fallback_edit }`
-//! plus `CommandContext.message_thread_id`), and a sqlite-backed
-//! [`EatKvStore`] for `eat.default-config` /
-//! `eat.configFileRemoteUrl` (interim: [`JsonFileKvStore`]).
-//! [`EatBackend::execute`] is the full post-photo-gate flow;
-//! [`EatxPlugin::handle`] runs control actions through it and
-//! reports the transport gap for generation. One deliberate
-//! divergence: Python refuses control actions when the *self*
-//! user has no avatar (photo check precedes dispatch); without
-//! transport photo access the handler cannot reproduce that gate.
+//! The daemon handles Telegram media. Local preferences are stored
+//! by [`JsonFileKvStore`].
 //!
 //! Quirks preserved:
 //! - The single argument is overloaded: username/uid *or* a control
@@ -50,18 +32,10 @@
 //!   value is a template *name* (e.g. `tui` from remote config).
 //! - `!`/`！` list hides chained second templates
 //!   (`positions[key][2]` values) from the listing.
-//!
-//! i18n: the plain consts are the zh text (byte-identical to the
-//! Python original); every user-visible string also has a
-//! `<name>_text(en)` selector and every text-producing function
-//! takes `en: bool` as its last parameter. The scaffold
-//! [`EatxPlugin::handle`] has no language in its context and
-//! defaults to English (the configured user language). Notify
-//! verbs from a remote config are user data and pass through
-//! untranslated, except the two built-ins (吃头像/踢人).
 
 use musemaid_core::markdown::escape as md_escape;
 use musemaid_core::plugin::{BoxFuture, CommandContext, Plugin, PluginOutcome};
+use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -823,207 +797,6 @@ pub fn eat_it<B: EatImageBackend>(
 
 // --- Backend ----------------------------------------------------------
 
-/// Minimal JSON value (config.json + kv file). musemaid-plugins has
-/// `serde` but no JSON format crate in its dependencies, and the
-/// config shape is small; object order is preserved because the
-/// template listing follows Python dict insertion order.
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-}
-
-fn parse_json(text: &str) -> Result<Json, String> {
-    struct P<'a> {
-        chars: std::iter::Peekable<std::str::Chars<'a>>,
-    }
-    impl P<'_> {
-        fn ws(&mut self) {
-            while self.chars.peek().is_some_and(|c| c.is_whitespace()) {
-                self.chars.next();
-            }
-        }
-        fn expect(&mut self, want: char) -> Result<(), String> {
-            self.ws();
-            match self.chars.next() {
-                Some(c) if c == want => Ok(()),
-                other => Err(format!("expected {want:?}, got {other:?}")),
-            }
-        }
-        fn value(&mut self) -> Result<Json, String> {
-            self.ws();
-            match self.chars.peek() {
-                Some('{') => {
-                    self.chars.next();
-                    let mut entries = Vec::new();
-                    self.ws();
-                    if self.chars.peek() == Some(&'}') {
-                        self.chars.next();
-                        return Ok(Json::Obj(entries));
-                    }
-                    loop {
-                        let key = match self.value()? {
-                            Json::Str(s) => s,
-                            _ => return Err("object key is not a string".into()),
-                        };
-                        self.expect(':')?;
-                        let val = self.value()?;
-                        entries.push((key, val));
-                        self.ws();
-                        match self.chars.next() {
-                            Some(',') => continue,
-                            Some('}') => break,
-                            other => return Err(format!("expected , or }}, got {other:?}")),
-                        }
-                    }
-                    Ok(Json::Obj(entries))
-                }
-                Some('[') => {
-                    self.chars.next();
-                    let mut items = Vec::new();
-                    self.ws();
-                    if self.chars.peek() == Some(&']') {
-                        self.chars.next();
-                        return Ok(Json::Arr(items));
-                    }
-                    loop {
-                        items.push(self.value()?);
-                        self.ws();
-                        match self.chars.next() {
-                            Some(',') => continue,
-                            Some(']') => break,
-                            other => return Err(format!("expected , or ], got {other:?}")),
-                        }
-                    }
-                    Ok(Json::Arr(items))
-                }
-                Some('"') => Ok(Json::Str(self.string()?)),
-                Some('t') => self.literal("true", Json::Bool(true)),
-                Some('f') => self.literal("false", Json::Bool(false)),
-                Some('n') => self.literal("null", Json::Null),
-                Some(_) => self.number(),
-                None => Err("unexpected end of JSON".into()),
-            }
-        }
-        fn literal(&mut self, word: &str, value: Json) -> Result<Json, String> {
-            for want in word.chars() {
-                if self.chars.next() != Some(want) {
-                    return Err(format!("bad literal, expected {word}"));
-                }
-            }
-            Ok(value)
-        }
-        fn number(&mut self) -> Result<Json, String> {
-            let mut s = String::new();
-            while let Some(c) = self.chars.peek() {
-                if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E') {
-                    s.push(*c);
-                    self.chars.next();
-                } else {
-                    break;
-                }
-            }
-            s.parse::<f64>()
-                .map(Json::Num)
-                .map_err(|_| format!("bad number {s:?}"))
-        }
-        fn hex4(&mut self) -> Result<u32, String> {
-            let mut v = 0u32;
-            for _ in 0..4 {
-                let c = self.chars.next().ok_or("short \\u escape")?;
-                v = v * 16 + c.to_digit(16).ok_or("bad \\u escape")?;
-            }
-            Ok(v)
-        }
-        fn string(&mut self) -> Result<String, String> {
-            self.expect('"')?;
-            let mut out = String::new();
-            loop {
-                match self.chars.next().ok_or("unterminated string")? {
-                    '"' => return Ok(out),
-                    '\\' => match self.chars.next().ok_or("unterminated escape")? {
-                        '"' => out.push('"'),
-                        '\\' => out.push('\\'),
-                        '/' => out.push('/'),
-                        'b' => out.push('\u{0008}'),
-                        'f' => out.push('\u{000C}'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        'u' => {
-                            let hi = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&hi) {
-                                // Surrogate pair.
-                                if self.chars.next() == Some('\\')
-                                    && self.chars.next() == Some('u')
-                                {
-                                    let lo = self.hex4()?;
-                                    let c = 0x10000
-                                        + ((hi - 0xD800) << 10)
-                                        + lo.saturating_sub(0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    out.push('\u{FFFD}');
-                                }
-                            } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
-                            }
-                        }
-                        other => return Err(format!("bad escape \\{other}")),
-                    },
-                    c => out.push(c),
-                }
-            }
-        }
-    }
-    let mut parser = P {
-        chars: text.chars().peekable(),
-    };
-    let value = parser.value()?;
-    parser.ws();
-    if parser.chars.next().is_some() {
-        return Err("trailing data after JSON value".into());
-    }
-    Ok(value)
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Merged template config: builtins with remote `config.json`
 /// merged over them (Python `loadConfigFile`). Positions keep
 /// insertion order for the `!` listing. Unlike Python's globals,
@@ -1062,24 +835,22 @@ impl EatConfig {
     /// required (Python KeyError → load failure);
     /// `extensionConfig` is optional.
     pub fn from_remote_json(content: &str) -> Result<Self, String> {
-        let root = parse_json(content)?;
+        let root: Json = serde_json::from_str(content).map_err(|e| e.to_string())?;
         let mut config = Self::builtin();
 
         let positions = root
             .get("positions")
             .ok_or("config missing \"positions\"")?;
-        let Json::Obj(entries) = positions else {
+        let Json::Object(entries) = positions else {
             return Err("\"positions\" is not an object".into());
         };
         for (key, value) in entries {
-            let Json::Arr(items) = value else {
+            let Json::Array(items) = value else {
                 return Err(format!("positions[{key:?}] is not an array"));
             };
             let num = |i: usize| -> Result<i64, String> {
-                match items.get(i) {
-                    Some(Json::Num(n)) => Ok(*n as i64),
-                    _ => Err(format!("positions[{key:?}][{i}] is not a number")),
-                }
+                items.get(i).and_then(Json::as_f64).map(|n| n as i64)
+                    .ok_or_else(|| format!("positions[{key:?}][{i}] is not a number"))
             };
             let pos = Position {
                 x: num(0)?,
@@ -1093,7 +864,7 @@ impl EatConfig {
         }
 
         let notifies = root.get("notifies").ok_or("config missing \"notifies\"")?;
-        let Json::Obj(entries) = notifies else {
+        let Json::Object(entries) = notifies else {
             return Err("\"notifies\" is not an object".into());
         };
         for (key, value) in entries {
@@ -1102,7 +873,7 @@ impl EatConfig {
             }
         }
 
-        if let Some(Json::Obj(entries)) = root.get("extensionConfig") {
+        if let Some(Json::Object(entries)) = root.get("extensionConfig") {
             for (key, value) in entries {
                 let swap = match value.get("isSwap") {
                     Some(Json::Bool(b)) => *b,
@@ -1116,7 +887,7 @@ impl EatConfig {
         let need = root
             .get("needDownloadFileList")
             .ok_or("config missing \"needDownloadFileList\"")?;
-        let Json::Arr(items) = need else {
+        let Json::Array(items) = need else {
             return Err("\"needDownloadFileList\" is not an array".into());
         };
         config.need_download = items
@@ -1163,8 +934,8 @@ impl JsonFileKvStore {
         let Ok(content) = std::fs::read_to_string(&self.path) else {
             return BTreeMap::new();
         };
-        match parse_json(&content) {
-            Ok(Json::Obj(entries)) => entries
+        match serde_json::from_str(&content) {
+            Ok(Json::Object(entries)) => entries
                 .into_iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
                 .collect(),
@@ -1172,15 +943,9 @@ impl JsonFileKvStore {
         }
     }
     fn write_all(&self, map: &BTreeMap<String, String>) {
-        let body = map
-            .iter()
-            .map(|(k, v)| format!("{}: {}", json_escape(k), json_escape(v)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // Atomic tmp + rename: a concurrent reader must never see
-        // the truncated file an in-place write exposes (it would
-        // parse as an empty store and drop every other key).
-        let _ = write_atomically(&self.path, format!("{{{body}}}").as_bytes());
+        if let Ok(body) = serde_json::to_vec(map) {
+            let _ = write_atomically(&self.path, &body);
+        }
     }
 }
 
@@ -1426,9 +1191,9 @@ impl EatBackend {
     ) -> Result<String, String> {
         let content = std::fs::read_to_string(self.config_path())
             .map_err(|_| err_update_templates_text(en).to_string())?;
-        let root = parse_json(&content)
+        let root: Json = serde_json::from_str(&content)
             .map_err(|_| err_update_templates_text(en).to_string())?;
-        let Some(Json::Arr(items)) = root.get("needDownloadFileList") else {
+        let Some(Json::Array(items)) = root.get("needDownloadFileList") else {
             return Err(err_update_templates_text(en).to_string());
         };
         let mut success: Vec<String> = Vec::new();
@@ -1473,41 +1238,23 @@ impl EatBackend {
         let out_path = self
             .eat_dir
             .join(format!("eat-{}.webp", fresh_temp_suffix()));
-        let positions = config
-            .positions
-            .iter()
-            .map(|(k, p)| {
-                let next = match &p.next {
-                    Some(n) => format!(", {}", json_escape(n)),
-                    None => String::new(),
-                };
-                format!("{}: [{}, {}{}]", json_escape(k), p.x, p.y, next)
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let swap = config
-            .extension_swap
-            .iter()
-            .map(|(k, v)| format!("{}: {}", json_escape(k), v))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sender = match sender_photo {
-            Some(p) => json_escape(&p.display().to_string()),
-            None => "null".to_string(),
-        };
-        let spec = format!(
-            "{{\"eat_dir\": {}, \"template\": {}, \"rotate\": {}, \
-             \"photo\": {}, \"sender_photo\": {}, \
-             \"positions\": {{{}}}, \"swap\": {{{}}}, \"out\": {}}}",
-            json_escape(&self.eat_dir.display().to_string()),
-            json_escape(&template.as_str()),
-            rotate180,
-            json_escape(&photo.display().to_string()),
-            sender,
-            positions,
-            swap,
-            json_escape(&out_path.display().to_string()),
-        );
+        let positions: serde_json::Map<_, _> = config.positions.iter().map(|(key, p)| {
+            let coords = match &p.next {
+                Some(next) => json!([p.x, p.y, next]),
+                None => json!([p.x, p.y]),
+            };
+            (key.clone(), coords)
+        }).collect();
+        let spec = json!({
+            "eat_dir": self.eat_dir.to_string_lossy(),
+            "template": template.as_str(),
+            "rotate": rotate180,
+            "photo": photo.to_string_lossy(),
+            "sender_photo": sender_photo.map(Path::to_string_lossy),
+            "positions": positions,
+            "swap": config.extension_swap,
+            "out": out_path.to_string_lossy(),
+        }).to_string();
         let mut child = Command::new(&self.python_bin)
             .args(["-c", COMPOSITE_SCRIPT])
             .stdin(Stdio::piped())
@@ -2204,7 +1951,9 @@ mod tests {
             path: dir.join("eat-kv.json"),
         };
         assert_eq!(kv.get(DEFAULT_CONFIG_KEY), None);
+        std::fs::write(&kv.path, r#"{"emoji":"\ud83d\ude80","ignored":42}"#).unwrap();
         kv.set(DEFAULT_CONFIG_KEY, "tui");
+        assert_eq!(kv.get("emoji").as_deref(), Some("🚀"));
         kv.set(CONFIG_FILE_REMOTE_URL_KEY, "https://example.com/c.json");
         assert_eq!(kv.get(DEFAULT_CONFIG_KEY).as_deref(), Some("tui"));
         kv.delete(DEFAULT_CONFIG_KEY);
