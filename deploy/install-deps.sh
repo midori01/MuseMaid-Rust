@@ -107,7 +107,7 @@ else
     tmp="$(mktemp -d)"
     url="https://github.com/fastfetch-cli/fastfetch/releases/download/$FASTFETCH_VERSION/fastfetch-linux-$arch.tar.gz"
     if download "$url" "$tmp/ff.tar.gz" && sha256_ok "$tmp/ff.tar.gz" "$sha" \
-       && tar xzf "$tmp/ff.tar.gz" -C "$tmp" 2>/dev/null; then
+       && tar --no-same-owner -xzf "$tmp/ff.tar.gz" -C "$tmp" 2>/dev/null; then
       src="$(find "$tmp" -path '*/usr/bin/fastfetch' -type f | head -1)"
       if [ -n "$src" ] && cp "$src" "$DEPLOY/bin/.fastfetch.tmp" \
          && chmod 755 "$DEPLOY/bin/.fastfetch.tmp" \

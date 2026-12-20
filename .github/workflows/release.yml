@@ -43,7 +43,7 @@ jobs:
           cp target/release/musemaid target/release/login "dist/${pkg}/"
           cp README.md LICENSE config.example.toml "dist/${pkg}/"
           cp -r deploy "dist/${pkg}/deploy"
-          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          tar --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
           (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
           ls -lh dist/
       - uses: actions/upload-artifact@v4

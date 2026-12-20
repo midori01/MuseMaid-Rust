@@ -726,8 +726,12 @@ mod wiring {
                     tmp.display()
                 ))?;
             }
+            // --no-same-owner: the daemon runs as root with an
+            // empty CapabilityBoundingSet (no CAP_CHOWN), where
+            // GNU tar defaults to preserving the tarball's
+            // uid/gid and fails with "Cannot change ownership".
             run(&format!(
-                "tar -xzf '{}/{asset}' -C '{}'",
+                "tar --no-same-owner -xzf '{}/{asset}' -C '{}'",
                 tmp.display(),
                 tmp.display()
             ))?;
