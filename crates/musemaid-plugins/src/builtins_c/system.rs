@@ -26,6 +26,7 @@
 //!   capability; paste upload needs HTTP.
 
 use super::{arg_error, not_wired};
+pub use musemaid_core::markdown::escape_html as html_escape;
 use musemaid_core::markdown::{
     escape as md_escape, escape_code as md_escape_code,
     escape_url as md_escape_url,
@@ -276,22 +277,6 @@ pub fn eval_allowed(dev_flag_exists: bool) -> bool {
 
 pub fn eval_dev_flag_exists(base: &Path) -> bool {
     base.join(DEV_FLAG_FILE).exists()
-}
-
-/// `html.escape` (quote=True default escapes quotes too).
-pub fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// The `code_result` template. `result_html` is the already-wrapped

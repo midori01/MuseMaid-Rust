@@ -25,6 +25,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build (with login/transport)
-        run: cargo build --workspace --all-features
+        run: cargo build --locked --workspace --all-features
       - name: Test
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features

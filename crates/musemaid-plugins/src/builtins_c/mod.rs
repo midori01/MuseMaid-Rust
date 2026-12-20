@@ -282,16 +282,10 @@ pub fn register(registry: &mut Registry) {
     }
 }
 
-/// Minimal ordered JSON value for payload construction.
-///
-/// Python payloads are `dict`s dumped with
-/// `json.dumps(..., separators=(",", ":"))`: insertion order is
-/// preserved and there is no whitespace. `serde_json` is only a
-/// dev-dependency of this crate, so payload builders use this
-/// instead; when the wiring phase promotes `serde_json` to a real
-/// dependency these can become `serde_json::Value` mechanically.
+/// Payload objects keep Python dict insertion order.
 pub(crate) mod json {
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+    #[serde(untagged)]
     pub enum Json {
         Null,
         Bool(bool),
@@ -299,7 +293,7 @@ pub(crate) mod json {
         Float(f64),
         Str(String),
         Arr(Vec<Json>),
-        /// Insertion-ordered, like a Python dict.
+        #[serde(serialize_with = "ordered_object")]
         Obj(Vec<(String, Json)>),
     }
 
@@ -365,77 +359,15 @@ pub(crate) mod json {
 
         /// `json.dumps(data, separators=(",", ":"))`.
         pub fn to_compact(&self) -> String {
-            let mut out = String::new();
-            self.write(&mut out);
-            out
-        }
-
-        fn write(&self, out: &mut String) {
-            match self {
-                Json::Null => out.push_str("null"),
-                Json::Bool(true) => out.push_str("true"),
-                Json::Bool(false) => out.push_str("false"),
-                Json::Int(v) => out.push_str(&v.to_string()),
-                Json::Float(v) => out.push_str(&format_float(*v)),
-                Json::Str(v) => write_string(v, out),
-                Json::Arr(items) => {
-                    out.push('[');
-                    for (i, item) in items.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        item.write(out);
-                    }
-                    out.push(']');
-                }
-                Json::Obj(pairs) => {
-                    out.push('{');
-                    for (i, (k, v)) in pairs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        write_string(k, out);
-                        out.push(':');
-                        v.write(out);
-                    }
-                    out.push('}');
-                }
-            }
+            serde_json::to_string(self).expect("JSON values serialize to strings")
         }
     }
 
-    /// Python `json` float repr: shortest round-trip, always with a
-    /// decimal point or exponent (`1.0`, not `1`).
-    fn format_float(v: f64) -> String {
-        if v == v.trunc() && v.is_finite() && v.abs() < 1e16 {
-            format!("{v:.1}")
-        } else {
-            format!("{v}")
-        }
-    }
-
-    fn write_string(s: &str, out: &mut String) {
-        out.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0c}' => out.push_str("\\f"),
-                c if (c as u32) < 0x20 => {
-                    out.push_str(&format!("\\u{:04x}", c as u32));
-                }
-                // Python ensure_ascii=True escapes non-ASCII as
-                // \uXXXX; Mixpanel/Sentry accept raw UTF-8 too, and
-                // raw text keeps payloads diffable. Deliberate
-                // divergence, semantically identical JSON.
-                c => out.push(c),
-            }
-        }
-        out.push('"');
+    fn ordered_object<S: serde::Serializer>(
+        pairs: &[(String, Json)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(pairs.iter().map(|(key, value)| (key, value)))
     }
 
     #[cfg(test)]

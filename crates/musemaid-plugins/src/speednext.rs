@@ -1,51 +1,7 @@
 //! `speednext` plugin (command `-s`): Cloudflare speedtest.
-//! Port of plugins/speednext.py (the Muse-VM Cloudflare rewrite,
-//! not the kix1 Ookla original): unit conversion, ping/jitter/
-//! bandwidth statistics, ip-api field shaping, the exact
-//! result-card text, subcommand dispatch, result-image layout
-//! math, and (Phase 3) the real measurement backend.
-//!
-//! Backend: musemaid-plugins has no HTTP/TLS dependency (and this
-//! worker may not edit `Cargo.toml`), so measurement drives the
-//! system `curl` — the same egress path Python's httpx uses:
-//! proxy from `HTTPS_PROXY`/`https_proxy` (on the Muse VM that is
-//! `hatch-egress-proxy:3128` with credentials), egress CA bundle
-//! when present, `--noproxy *` when no proxy is configured
-//! (Python `trust_env=False`). Ping probes run in one curl
-//! process so the connection is reused exactly like httpx;
-//! download/upload use one curl process per stream. The result
-//! card is rendered by an embedded PIL script ported from
-//! `render_result_image`. Native replacement, when dependency
-//! ownership opens: `reqwest` (rustls) + `image` + a font
-//! rasterizer, deleting the subprocess paths.
-//!
-//! Transport gap: Python edits the command to
-//! [`MSG_PROCESSING`], then sends the card photo (replying to the
-//! replied-to message when there is one) and deletes the command,
-//! falling back to a text edit on photo failure/timeout.
-//! `PluginOutcome` cannot express progress edits, photo send or
-//! deletion yet, so [`SpeednextPlugin::handle`] returns the text
-//! edit (Python's fallback) and [`SpeedBackend::run_action`]
-//! returns the full [`SpeedAction`] for the transport to execute
-//! once musemaid-core gains (precisely):
-//! `Sequence(Vec<PluginOutcome>)`,
-//! `SendPhoto { path, caption, reply_to_message_id,
-//! message_thread_id, delete_command_on_success, fallback_edit,
-//! timeout_secs }`, and `CommandContext.message_thread_id`.
-//! `need_admin=True` also needs transport-side enforcement;
-//! `CommandContext` carries no admin flag.
-//!
-//! `lang(...)` strings are the zh-cn values from
-//! languages/built-in/zh-cn.yml; other locales are a caller-side
-//! lookup by the same keys.
-//!
-//! i18n: the plain consts are the zh text (byte-identical to the
-//! Python original); every user-visible string also has a
-//! `<name>_text(en)` selector and every text-producing function
-//! takes `en: bool` as its last parameter. The result card text
-//! is already English in both languages. The scaffold
-//! [`SpeednextPlugin::handle`] has no language in its context and
-//! defaults to English (the configured user language).
+//! Reuses one curl connection for ping probes and runs a separate
+//! process per transfer stream. The daemon sends the PIL result card
+//! or falls back to the text returned by [`SpeednextPlugin`].
 
 use musemaid_core::markdown::{
     escape as md_escape, escape_code as md_escape_code,
@@ -458,38 +414,12 @@ pub fn update_message_text(en: bool) -> &'static str {
 /// `speedtest.json` content as Python `json.dump` writes it
 /// (default separators, `None` → `null`).
 pub fn default_server_json(server_id: Option<&str>) -> String {
-    match server_id {
-        Some(id) => format!(
-            "{{\"default_server_id\": \"{}\"}}",
-            id.replace('\\', "\\\\").replace('"', "\\\"")
-        ),
-        None => "{\"default_server_id\": null}".to_string(),
-    }
+    format!("{{\"default_server_id\": {}}}", serde_json::json!(server_id))
 }
 
-/// Read `default_server_id` back out of `speedtest.json` content.
-/// Minimal extraction (the file is only ever written by
-/// [`default_server_json`]); `None` for null/missing/malformed.
 pub fn parse_default_server_json(content: &str) -> Option<String> {
-    let after_key = content.split("\"default_server_id\"").nth(1)?;
-    let after_colon = after_key.split_once(':')?.1.trim_start();
-    if after_colon.starts_with("null") {
-        return None;
-    }
-    let mut chars = after_colon.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                c => out.push(c),
-            },
-            c => out.push(c),
-        }
-    }
+    let data: serde_json::Value = serde_json::from_str(content).ok()?;
+    data["default_server_id"].as_str().map(str::to_owned)
 }
 
 // --- Result image layout math (render_result_image) -----------------
@@ -1018,13 +948,11 @@ impl SpeedBackend {
         if !out.status.success() {
             return IpInfo::default();
         }
-        let body = String::from_utf8_lossy(&out.stdout);
-        shape_ip_info(
-            &json_string_field(&body, "as").unwrap_or_default(),
-            &json_string_field(&body, "isp").unwrap_or_default(),
-            &json_string_field(&body, "country").unwrap_or_default(),
-            &json_string_field(&body, "countryCode").unwrap_or_default(),
-        )
+        let Ok(data) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return IpInfo::default();
+        };
+        let field = |key: &str| data[key].as_str().unwrap_or_default();
+        shape_ip_info(field("as"), field("isp"), field("country"), field("countryCode"))
     }
 
     fn interface(&self) -> String {
@@ -1193,36 +1121,6 @@ impl SpeedBackend {
                 timeout_secs: PHOTO_TIMEOUT_SECS,
             },
             None => SpeedAction::Edit(des),
-        }
-    }
-}
-
-/// Minimal `"key": "value"` extraction from a flat JSON object
-/// (ip-api response). Handles the standard string escapes.
-fn json_string_field(body: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after_key = body.split(&needle).nth(1)?;
-    let after_colon = after_key.split_once(':')?.1.trim_start();
-    let mut chars = after_colon.strip_prefix('"')?.chars();
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    out.push(
-                        u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)?,
-                    );
-                }
-                c => out.push(c),
-            },
-            c => out.push(c),
         }
     }
 }
@@ -1577,6 +1475,10 @@ mod tests {
         assert_eq!(parse_default_server_json("{\"default_server_id\": null}"), None);
         assert_eq!(parse_default_server_json("{}"), None);
         assert_eq!(parse_default_server_json("garbage"), None);
+        assert_eq!(parse_default_server_json(r#"{"default_server_id":"42""#), None);
+        assert_eq!(parse_default_server_json(r#"{"nested":{"default_server_id":"42"}}"#), None);
+        let id = "test\n\"\\🚀";
+        assert_eq!(parse_default_server_json(&default_server_json(Some(id))).as_deref(), Some(id));
     }
 
     #[test]
