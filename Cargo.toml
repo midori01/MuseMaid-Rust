@@ -1,25 +1,31 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/musemaid-core",
-    "crates/musemaid-plugins",
-    "crates/musemaid-telegram",
-    "crates/musemaid",
-]
-
-[workspace.package]
+[package]
+name = "musemaid"
 version = "0.2.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
+description = "Telegram userbot"
 
-[workspace.dependencies]
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono-tz = "0.10"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# Exact: some raw API calls depend on this version's Telegram layer.
+grammers-client = { version = "=0.12.0", features = ["proxy"] }
+grammers-session = "=0.12.0"
+percent-encoding = "2"
+png = "0.17"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rpassword = "7"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: the eat catalogue keeps its template order.
+serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
+toml_edit = "0.22"
 
 [profile.release]
-# Userbot runs unattended for months; favour size + debuggability over
-# the last few percent of speed.
 opt-level = 2
 debug = 1

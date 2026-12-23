@@ -1,28 +1,18 @@
 #!/usr/bin/env bash
-# Install MuseMaid-Rust runtime dependencies into the deploy dir so a
-# fresh install works out of the box and survives VM replacement
-# (home persists, /usr/local and apt packages do not):
-#   - fastfetch (pinned release, sha256-verified) -> $DEPLOY/bin/
-#     (for `-sysinfo`; the systemd unit puts $DEPLOY/bin on PATH)
-#   - Pillow -> $DEPLOY/python-packages/ (unit PYTHONPATH; eatx `-x`
-#     and speedtest `-s` render images via python3 + PIL)
-#   - DejaVu Sans fonts -> $DEPLOY/fonts/ (speedtest card renderer)
-#   - system tools (curl, python3, timeout, date, sh): present on the
-#     Muse VM image; on other Debian/Ubuntu hosts, apt-get installs
-#     the missing ones when running as root or with passwordless sudo.
-# Idempotent and quiet when everything is present. Download failures
-# back off for an hour (stamp file) so the 60s ensure hook does not
-# hammer the network. Usage: install-deps.sh [deploy-dir]
-# Env: MUSEMAID_DEPLOY_DIR, MUSEMAID_FORCE_PILLOW=1 (test hook).
+# Install what MuseMaid-Rust runs into the deploy dir, which survives VM
+# replacement: fastfetch (-sysinfo), Pillow (-s, -x) and DejaVu fonts (-s).
+# Missing system tools come from apt-get. After a failed download, wait an
+# hour before trying again.
+# Usage: install-deps.sh [deploy-dir]
 set -uo pipefail
-DEPLOY="${1:-${MUSEMAID_DEPLOY_DIR:-$HOME/musemaid-deploy}}"
+DEPLOY="${1:-$HOME/musemaid-deploy}"
 mkdir -p "$DEPLOY/bin" "$DEPLOY/fonts"
 export http_proxy="${http_proxy:-http://hatch-egress-proxy:3128}"
 export https_proxy="${https_proxy:-http://hatch-egress-proxy:3128}"
 export HTTP_PROXY="${HTTP_PROXY:-$http_proxy}"
 export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
 export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1}"
-# Only force the Muse proxy when it resolves; elsewhere use direct.
+# Only the Muse VM has this proxy.
 if ! getent hosts hatch-egress-proxy >/dev/null 2>&1; then
   unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 fi
@@ -31,27 +21,13 @@ FAIL=0
 note() { echo "deps: $*"; }
 
 download() { # url dest
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 120 -o "$2" "$1"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -T 120 -O "$2" "$1"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$1" "$2"
-  else
-    return 1
-  fi
+  curl -fsSL --max-time 120 -o "$2" "$1"
 }
 
 sha256_ok() { # file expected
-  if command -v sha256sum >/dev/null 2>&1; then
-    echo "$2  $1" | sha256sum -c - >/dev/null 2>&1
-  else
-    python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" \
-      | grep -qx "$2"
-  fi
+  echo "$2  $1" | sha256sum -c - >/dev/null 2>&1
 }
 
-# Backoff stamp: skip downloads for 1h after a failure.
 STAMP="$DEPLOY/.deps-failed-at"
 backoff_active() {
   [ -f "$STAMP" ] || return 1
@@ -123,21 +99,14 @@ else
     rm -rf "$tmp"
   fi
 fi
-# Legacy fallback for a daemon started with the old unit PATH.
-if [ -x "$DEPLOY/bin/fastfetch" ] && [ ! -x /usr/local/bin/fastfetch ] \
-   && [ -w /usr/local/bin ]; then
-  cp "$DEPLOY/bin/fastfetch" /usr/local/bin/fastfetch 2>/dev/null \
-    && chmod 755 /usr/local/bin/fastfetch || true
-fi
-
 # --- Pillow ---------------------------------------------------------
 pillow_ok() {
   PYTHONPATH="$DEPLOY/python-packages${PYTHONPATH:+:$PYTHONPATH}" \
     python3 -c 'import PIL.Image, PIL.ImageDraw, PIL.ImageFont' >/dev/null 2>&1
 }
-if [ "${MUSEMAID_FORCE_PILLOW:-}" != 1 ] && pillow_ok; then
+if pillow_ok; then
   :
-elif backoff_active && [ "${MUSEMAID_FORCE_PILLOW:-}" != 1 ]; then
+elif backoff_active; then
   note "Pillow missing (download backoff)"; FAIL=1
 elif command -v python3 >/dev/null 2>&1; then
   note "installing Pillow into $DEPLOY/python-packages"
@@ -156,12 +125,12 @@ fi
 font_ok() { [ -s "$DEPLOY/fonts/DejaVuSans.ttf" ] && [ -s "$DEPLOY/fonts/DejaVuSans-Bold.ttf" ]; }
 if font_ok; then
   :
-elif [ "${MUSEMAID_FORCE_FONTS:-}" != 1 ] && [ -s /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+elif [ -s /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
   cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
      /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
      "$DEPLOY/fonts/" 2>/dev/null && note "DejaVu fonts copied from system" \
     || { note "font copy failed"; FAIL=1; }
-elif backoff_active && [ "${MUSEMAID_FORCE_FONTS:-}" != 1 ]; then
+elif backoff_active; then
   note "fonts missing (download backoff; renderer falls back)"; FAIL=1
 else
   tmp="$(mktemp -d)"

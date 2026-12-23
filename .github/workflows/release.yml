@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build (e.g. v0.1.0)"
+        description: "Tag to build"
         required: true
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --locked --release -p musemaid --features login --bins
+        run: cargo build --locked --release
       - name: Package
         env:
           TAG: ${{ inputs.tag || github.ref_name }}

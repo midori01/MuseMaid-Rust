@@ -1,57 +1,33 @@
-# MuseMaid-Rust example config. Copy to musemaid.toml, fill in,
-# chmod 600. Never commit the real file.
+# Copy to musemaid.toml, fill in and chmod 600.
 
-prefix = "-"
-language = "en"
-timezone = "Asia/Tokyo"
-# log_chat_id = -1000000000000
-
-# Telegram API credentials from https://my.telegram.org
+# From https://my.telegram.org
 api_id = 0
 api_hash = ""
 
-# Egress proxy (Muse VM: HTTP CONNECT; the binary bridges
-# SOCKS5 -> HTTP CONNECT for grammers). Remove if direct egress.
-# Public -sum: chats where any non-bot member may trigger `-sum`
-# (only that command; everything else stays owner/sudo-only).
-# Prefer chat ids. Titles are exact-match bootstrap: the id is
-# resolved + logged at startup, then pin the id and drop the
-# title. Empty/absent = feature off.
+prefix = "-"
+
+# Where -log and the notices of -prune etc. go.
+# log_chat_id = -1000000000000
+
+# Groups whose members may use -sum (and nothing else). Titles must match
+# exactly and are resolved once at startup; the log then shows the id to use
+# instead.
 # sum_public_chat_ids = [-1000000000000]
 # sum_public_chat_titles = ["Example Group"]
 # sum_public_max_n = 200
 # sum_public_cooldown_secs = 300
 # sum_public_user_cooldown_secs = 900
 
+# Remove to connect directly. kind is "http" (CONNECT) or "socks5".
 [proxy]
 kind = "http"
 addr = "hatch-egress-proxy"
 port = 3128
 
-# Autochangename: background job that rewrites the account name
-# once a minute, keeping a rendered time suffix last. Uncomment
-# to configure; every key is optional and defaults as shown.
-# The --autochangename CLI flag still works and overrides
-# `enabled` (forces the job on even if enabled = false/absent);
-# the other keys below still apply.
-#
+# Show the time at the end of your name, updated every minute.
 # [autochangename]
-# enabled = false
-# # Name kept in front of the time suffix. When omitted, it is
-# # extracted from the current profile name (a trailing rendered
-# # time suffix is stripped).
-# base_name = "Example"
-# # Fixed offset ("+09:00", "-05:00") or IANA name
-# # ("Asia/Tokyo"). Independent of the top-level timezone.
-# timezone = "+09:00"
-# # Time suffix template. Placeholders: {period} (Japanese
-# # time-of-day), {hour} (12-hour, unpadded), {hour24}
-# # (24-hour, zero-padded), {minute} (zero-padded), {emoji}.
-# template = "{period}{hour}:{minute} {emoji}"
-# # On a manual rename, pause instead of overwriting it and
-# # re-extract the base name from the manually set name.
-# pause_on_manual = true
-#
-# The time suffix is always last: with no last_name on the
-# profile, first_name = "{base} {suffix}"; with a last_name,
-# first_name = base and last_name = suffix.
+# enabled = false          # --autochangename also enables it
+# base_name = "Example"    # default: your current name
+# timezone = "+09:00"      # or a name such as "Asia/Tokyo"
+# template = "{period}{hour}:{minute} {emoji}"    # also {hour24}
+# pause_on_manual = true   # after a manual rename, adopt the new name

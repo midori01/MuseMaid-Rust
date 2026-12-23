@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
-# Ensure MuseMaid-Rust is running on the Muse VM. Canonical deploy
-# files live in the repo deploy/; copies in ~/musemaid-deploy/ are
-# synced from the repo on every run. Python version lives on kix1.
+# Ensure MuseMaid-Rust is running on the Muse VM. The files in the
+# repo's deploy/ are copied to ~/musemaid-deploy/ on every run.
 # Output: "OK ..." / "REPAIRED ..." / "STOPPED ..." / "FAIL ...".
 set -uo pipefail
 REPO="$HOME/workspace/musemaid-rust"
 DEPLOY="$HOME/musemaid-deploy"
-# ~/musemaid: unit ReadWritePaths target (eat/speedtest data);
+# ~/musemaid: unit ReadWritePaths target (-x data);
 # must exist before the hardened unit starts.
 mkdir -p "$DEPLOY/data/sum" "$DEPLOY/bin" "$HOME/musemaid/plugins/eat"
 exec 9>"$DEPLOY/.ensure.lock"
 flock -n 9 || { echo "OK ensure already running"; exit 0; }
 
-# Desired state lives in the deploy dir (untracked); repo ships an
-# example only. Trim whitespace/CRLF.
 DESIRED="$(tr -d ' \t\r\n' < "$DEPLOY/desired-state" 2>/dev/null || echo stopped)"
 if [ "$DESIRED" != "running" ]; then
   systemctl stop musemaid.service sum-inline.service 2>/dev/null || true
@@ -27,7 +24,7 @@ export HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"
 export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1}"
 chmod 600 "$DEPLOY/musemaid.toml" "$DEPLOY/data/musemaid.session" "$DEPLOY/data/sum/bot_token" 2>/dev/null || true
 
-# Sync canonical copies repo -> deploy (when repo present).
+bot_changed=0
 if [ -d "$REPO/deploy" ]; then
   for f in ensure.sh musemaid.service sum-inline.service sum_inline_bot.py install-deps.sh; do
     # Atomic tmp+mv: ensure.sh overwriting itself in place would
@@ -37,6 +34,7 @@ if [ -d "$REPO/deploy" ]; then
       cp "$REPO/deploy/$f" "$DEPLOY/.$f.tmp.$$" 2>/dev/null \
         && chmod +x "$DEPLOY/.$f.tmp.$$" 2>/dev/null \
         && mv -f "$DEPLOY/.$f.tmp.$$" "$DEPLOY/$f" 2>/dev/null \
+        && { [ "$f" != sum_inline_bot.py ] || bot_changed=1; } \
         || rm -f "$DEPLOY/.$f.tmp.$$" 2>/dev/null || true
     fi
   done
@@ -55,7 +53,7 @@ REPAIRED=""
 # sum-inline: unit from deploy copy; owner id via EnvironmentFile
 # outside the repo so canonical unit never clobbers it.
 if [ -f "$DEPLOY/data/sum/bot_token" ]; then
-  changed=0
+  changed=$bot_changed
   if ! cmp -s "$DEPLOY/sum-inline.service" /etc/systemd/system/sum-inline.service 2>/dev/null; then
     cp "$DEPLOY/sum-inline.service" /etc/systemd/system/sum-inline.service && systemctl daemon-reload && changed=1
   fi
@@ -78,9 +76,7 @@ if systemctl is-active --quiet musemaid.service 2>/dev/null; then
   exit 0
 fi
 
-# Binaries come from GitHub releases only (same path as -update);
-# never compile locally. Fetch the latest release tarball, verify
-# sha256, smoke-test, then atomically swap into bin/.
+# Install the binaries of the latest release.
 fetch_release_binaries() {
   local arch tag asset base tmp pkg rc
   case "$(uname -m)" in

@@ -13,9 +13,8 @@ RestartSec=10
 TimeoutStopSec=20
 UMask=0077
 # Muse VM egress is HTTP CONNECT only. grammers speaks SOCKS5, so the
-# binary starts its in-process SOCKS5->HTTP CONNECT bridge from the
-# [proxy] kind="http" config; these env vars cover any other HTTP use
-# (and UpstreamProxy::from_env credential pickup).
+# binary bridges to the [proxy] of its config; the variables below are
+# for curl and the like.
 Environment=PATH=/home/hatch/musemaid-deploy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=PYTHONPATH=/home/hatch/musemaid-deploy/python-packages
 Environment=MUSEMAID_FONT_DIR=/home/hatch/musemaid-deploy/fonts
@@ -34,7 +33,7 @@ Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem
 # would break file ownership. Contain root instead: whole FS
 # read-only except the paths the daemon actually writes --
 # deploy dir (data/session/config, bin/ for -update self-replace)
-# and ~/musemaid (eat images, speedtest.json); /tmp via PrivateTmp
+# and ~/musemaid (eat images); /tmp via PrivateTmp
 # (update staging, backup/eatx/speed payloads). Reads elsewhere in
 # $HOME still work. Trade-off: owner -sh inherits this sandbox, so
 # -sh cannot write outside those paths, use sudo/setuid binaries,
