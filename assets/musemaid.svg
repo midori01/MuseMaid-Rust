@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="MuseMaid">
+  <title>MuseMaid</title>
+  <!-- Chat bubble: a Telegram userbot that lives in the conversation -->
+  <path fill="#2FA866" d="M64 28h128a36 36 0 0 1 36 36v96a36 36 0 0 1-36 36h-84l-52 36v-36a36 36 0 0 1-28-35V64a36 36 0 0 1 36-36Z"/>
+  <!-- Maid headdress: scalloped white frill -->
+  <g fill="#FFFFFF">
+    <circle cx="70" cy="96" r="15"/>
+    <circle cx="96" cy="80" r="17"/>
+    <circle cx="128" cy="74" r="18"/>
+    <circle cx="160" cy="80" r="17"/>
+    <circle cx="186" cy="96" r="15"/>
+    <path d="M56 108q72-38 144 0l-8 16q-64-32-128 0Z"/>
+  </g>
+  <!-- Face -->
+  <circle cx="102" cy="140" r="9" fill="#123524"/>
+  <circle cx="154" cy="140" r="9" fill="#123524"/>
+  <path d="M114 154q14 12 28 0" fill="none" stroke="#123524" stroke-width="7" stroke-linecap="round"/>
+  <ellipse cx="82" cy="152" rx="11" ry="6" fill="#FFB3C2"/>
+  <ellipse cx="174" cy="152" rx="11" ry="6" fill="#FFB3C2"/>
+  <!-- Apron with a pink bow -->
+  <path fill="#FFFFFF" d="M90 196l10-26q28 12 56 0l10 26Z"/>
+  <g>
+    <path fill="#FF7D9C" d="M128 184l-16-9v18Z"/>
+    <path fill="#FF7D9C" d="M128 184l16-9v18Z"/>
+    <circle cx="128" cy="184" r="6" fill="#E7547C"/>
+  </g>
+</svg>
