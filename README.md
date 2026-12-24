@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/musemaid.svg" alt="MuseMaid" width="128"></p>
+
 # MuseMaid-Rust
 
 A Telegram userbot in Rust, built on
